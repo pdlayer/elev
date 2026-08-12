@@ -23,8 +23,20 @@
 
             src = ./.;
 
-            nativeBuildInputs = [ pkgs.meson pkgs.ninja pkgs.pkg-config ];
+            nativeBuildInputs = [ pkgs.gnumake pkgs.stdenv.cc ];
             buildInputs = pkgs.lib.optionals (!pkgs.stdenv.isDarwin) [ pkgs.pam ];
+
+            buildPhase = ''
+              runHook preBuild
+              make
+              runHook postBuild
+            '';
+
+            installPhase = ''
+              runHook preInstall
+              make install PREFIX="$out" PAMDIR="$out/etc/pam.d"
+              runHook postInstall
+            '';
           };
         });
 
@@ -34,7 +46,7 @@
         in
         {
           default = pkgs.mkShell {
-            nativeBuildInputs = [ pkgs.meson pkgs.ninja pkgs.pkg-config pkgs.stdenv.cc ];
+            nativeBuildInputs = [ pkgs.gnumake pkgs.stdenv.cc ];
             buildInputs = pkgs.lib.optionals (!pkgs.stdenv.isDarwin) [ pkgs.pam ];
           };
         });

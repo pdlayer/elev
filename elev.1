@@ -90,9 +90,9 @@ $ elev /usr/bin/apt update
 Policy configuration file.
 .TP
 .I /etc/pam.d/elev
-PAM configuration file. A default profile is installed with
-.BR meson\ install ,
-but systems without a
+PAM configuration file. A default profile is installed by the
+.B make install
+ target, but systems without a
 .B system-auth
 stack, BSD-style PAM stacks, or macOS-specific PAM policy may need local
 adjustments.
