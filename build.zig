@@ -4,13 +4,15 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    const zig_pam = b.dependency("zig_pam", .{ .target = target, .optimize = optimize });
+
     const root_module = b.createModule(.{
         .root_source_file = b.path("main.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
     });
-    root_module.linkSystemLibrary("pam", .{});
+    root_module.addImport("pam", zig_pam.module("pam"));
 
     const exe = b.addExecutable(.{
         .name = "elev",
@@ -24,7 +26,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
-    test_module.linkSystemLibrary("pam", .{});
+    test_module.addImport("pam", zig_pam.module("pam"));
     const tests = b.addTest(.{ .root_module = test_module });
     const run_tests = b.addRunArtifact(tests);
     const test_step = b.step("test", "Run unit tests");

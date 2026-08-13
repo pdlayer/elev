@@ -1,9 +1,9 @@
 const std = @import("std");
 const common = @import("common.zig");
+const pam = @import("pam");
 
 pub const c = @cImport({
     @cDefine("_FORTIFY_SOURCE", "0");
-    @cInclude("security/pam_appl.h");
     @cInclude("dirent.h");
     @cInclude("errno.h");
     @cInclude("fcntl.h");
@@ -28,7 +28,7 @@ fn isMode(st: c.struct_stat, kind: c.mode_t) bool {
 }
 
 fn openPromptFd() c_int {
-    const fd = c.open("/dev/tty", c.O_RDONLY | c.O_CLOEXEC);
+    const fd = std.posix.openat(std.posix.AT.FDCWD, "/dev/tty", .{ .CLOEXEC = true }, 0) catch -1;
     if (fd != -1) return fd;
     if (c.isatty(c.STDIN_FILENO) == 0) return -1;
     return c.STDIN_FILENO;
@@ -36,7 +36,7 @@ fn openPromptFd() c_int {
 
 fn controllingTtyPath(buf: [*c]u8, len: usize) bool {
     var tty: ?[*:0]u8 = null;
-    const fd = c.open("/dev/tty", c.O_RDONLY | c.O_CLOEXEC);
+    const fd = std.posix.openat(std.posix.AT.FDCWD, "/dev/tty", .{ .CLOEXEC = true }, 0) catch -1;
     if (fd != -1) {
         tty = c.ttyname(fd);
         _ = c.close(fd);
@@ -48,14 +48,14 @@ fn controllingTtyPath(buf: [*c]u8, len: usize) bool {
     return n >= 0 and @as(usize, @intCast(n)) < len;
 }
 
-fn restoreTerminal(fd: c_int, old: *const c.struct_termios, changed: bool) void {
+fn restoreTerminal(fd: c_int, old: *const std.posix.termios, changed: bool) void {
     if (!changed) return;
-    _ = c.tcsetattr(fd, c.TCSANOW, old);
+    std.posix.tcsetattr(fd, .NOW, old.*) catch {};
     _ = c.fputc('\n', c.stderr);
     _ = c.fflush(c.stderr);
 }
 
-fn readFail(fd: c_int, stream: ?*c.FILE, line: [*c]u8, old: *const c.struct_termios, changed: bool) ?[*:0]u8 {
+fn readFail(fd: c_int, stream: ?*c.FILE, line: [*c]u8, old: *const std.posix.termios, changed: bool) ?[*:0]u8 {
     restoreTerminal(fd, old, changed);
     if (stream != null and stream != c.stdin) _ = c.fclose(stream) else if (fd != -1 and fd != c.STDIN_FILENO) _ = c.close(fd);
     c.free(line);
@@ -63,7 +63,7 @@ fn readFail(fd: c_int, stream: ?*c.FILE, line: [*c]u8, old: *const c.struct_term
 }
 
 fn readLine(echo: bool, prompt: ?[*:0]const u8) ?[*:0]u8 {
-    var old: c.struct_termios = undefined;
+    var old: std.posix.termios = undefined;
     var changed = false;
     var line: [*c]u8 = null;
     var cap: usize = 0;
@@ -73,10 +73,10 @@ fn readLine(echo: bool, prompt: ?[*:0]const u8) ?[*:0]u8 {
     if (prompt) |p| if (c.fputs(p, c.stderr) == c.EOF) return readFail(fd, stream, line, &old, changed);
     _ = c.fflush(c.stderr);
     if (!echo) {
-        if (c.tcgetattr(fd, &old) != 0) return readFail(fd, stream, line, &old, changed);
+        old = std.posix.tcgetattr(fd) catch return readFail(fd, stream, line, &old, changed);
         var new = old;
-        new.c_lflag &= ~@as(@TypeOf(new.c_lflag), c.ECHO);
-        if (c.tcsetattr(fd, c.TCSAFLUSH, &new) != 0) return readFail(fd, stream, line, &old, changed);
+        new.lflag.ECHO = false;
+        std.posix.tcsetattr(fd, .FLUSH, new) catch return readFail(fd, stream, line, &old, changed);
         changed = true;
     }
     if (fd == c.STDIN_FILENO) stream = c.stdin else {
@@ -102,42 +102,8 @@ fn passwordPrompt(user: ?[*:0]const u8, prompt: ?[*:0]const u8) ?[*:0]u8 {
     return @ptrCast(result);
 }
 
-fn conversationFail(replies: [*c]c.struct_pam_response, count: usize) c_int {
-    for (0..count) |i| c.free(replies[i].resp);
-    c.free(replies);
-    return c.PAM_CONV_ERR;
-}
-
-fn conversation(num: c_int, messages: [*c][*c]const c.struct_pam_message, response: [*c][*c]c.struct_pam_response, app: ?*anyopaque) callconv(.c) c_int {
-    if (num <= 0 or messages == null or response == null) return c.PAM_CONV_ERR;
-    const replies: [*c]c.struct_pam_response = @ptrCast(@alignCast(c.calloc(@intCast(num), @sizeOf(c.struct_pam_response)) orelse return c.PAM_CONV_ERR));
-    const count: usize = @intCast(num);
-    for (0..count) |i| {
-        const message = messages[i].*;
-        switch (message.msg_style) {
-            c.PAM_PROMPT_ECHO_OFF => {
-                const prompt = passwordPrompt(if (app) |p| @ptrCast(@alignCast(p)) else null, message.msg);
-                replies[i].resp = readLine(false, prompt);
-                c.free(prompt);
-                if (replies[i].resp == null) return conversationFail(replies, count);
-            },
-            c.PAM_PROMPT_ECHO_ON => {
-                replies[i].resp = readLine(true, message.msg);
-                if (replies[i].resp == null) return conversationFail(replies, count);
-            },
-            c.PAM_ERROR_MSG => if (message.msg != null) {
-                _ = c.fprintf(c.stderr, "%s\n", message.msg);
-                _ = c.fflush(c.stderr);
-            },
-            c.PAM_TEXT_INFO => if (message.msg != null) {
-                _ = c.fprintf(c.stdout, "%s\n", message.msg);
-                _ = c.fflush(c.stdout);
-            },
-            else => return conversationFail(replies, count),
-        }
-    }
-    response.* = replies;
-    return c.PAM_SUCCESS;
+fn userHash(user: []const u8, out: *[17]u8) [:0]const u8 {
+    return std.fmt.bufPrintZ(out, "{x:0>16}", .{hashBytes(user)}) catch unreachable;
 }
 
 fn ttyPath(user: [*:0]const u8, scope: ?[*:0]const u8, out: [*c]u8, len: usize) bool {
@@ -145,10 +111,12 @@ fn ttyPath(user: [*:0]const u8, scope: ?[*:0]const u8, out: [*c]u8, len: usize) 
     if (!controllingTtyPath(&raw, raw.len)) return false;
     var tty: [*:0]u8 = @ptrCast(&raw);
     if (c.strncmp(tty, "/dev/", 5) == 0) tty += 5;
+    var user_hash_buf: [17]u8 = undefined;
+    const user_hash = userHash(std.mem.span(user), &user_hash_buf);
     const n = if (scope) |s| if (s[0] != 0)
-        c.snprintf(out, len, "%s/%s_%s_%s", common.run_path, user, tty, s)
+        c.snprintf(out, len, "%s/%s_%s_%s", common.run_path, user_hash.ptr, tty, s)
     else
-        c.snprintf(out, len, "%s/%s_%s", common.run_path, user, tty) else c.snprintf(out, len, "%s/%s_%s", common.run_path, user, tty);
+        c.snprintf(out, len, "%s/%s_%s", common.run_path, user_hash.ptr, tty) else c.snprintf(out, len, "%s/%s_%s", common.run_path, user_hash.ptr, tty);
     if (n < 0 or @as(usize, @intCast(n)) >= len) return false;
     var i = common.run_path.len + 1;
     while (out[i] != 0) : (i += 1) if (out[i] == '/') {
@@ -201,10 +169,9 @@ fn checkPersist(user: [*:0]const u8, key: [*:0]const u8, data: []const u8, limit
     var buf: [512]u8 = undefined;
     var offset: usize = 0;
     while (true) {
-        const got = c.read(fd, &buf, buf.len);
-        if (got < 0) return false;
+        const got = std.posix.read(fd, &buf) catch return false;
         if (got == 0) break;
-        const n: usize = @intCast(got);
+        const n = got;
         if (n > data.len - offset or !std.mem.eql(u8, data[offset..][0..n], buf[0..n])) return false;
         offset += n;
     }
@@ -214,9 +181,11 @@ fn checkPersist(user: [*:0]const u8, key: [*:0]const u8, data: []const u8, limit
 fn updatePersist(user: [*:0]const u8, key: [*:0]const u8, data: []const u8) Error!void {
     if (!validPersistDir()) return error.PersistenceFailed;
     const old = c.umask(0o077);
-    if (c.mkdir(common.run_path, 0o700) == -1 and errnoPtr().* != c.EEXIST) {
-        _ = c.umask(old);
-        return error.PersistenceFailed;
+    if (c.mkdir(common.run_path, 0o700) != 0) {
+        if (errnoPtr().* != c.EEXIST) {
+            _ = c.umask(old);
+            return error.PersistenceFailed;
+        }
     }
     _ = c.umask(old);
     if (!validPersistDir()) return error.PersistenceFailed;
@@ -231,23 +200,34 @@ fn updatePersist(user: [*:0]const u8, key: [*:0]const u8, data: []const u8) Erro
     var st: c.struct_stat = undefined;
     if (c.fstat(fd, &st) != 0 or !validPersistFile(&st)) return error.PersistenceFailed;
     if (c.lseek(fd, 0, c.SEEK_SET) == -1) return error.PersistenceFailed;
-    if (data.len != 0 and c.write(fd, data.ptr, data.len) != @as(isize, @intCast(data.len))) return error.PersistenceFailed;
+    if (data.len != 0) {
+        var written: usize = 0;
+        while (written < data.len) {
+            const n = c.write(fd, data[written..].ptr, data.len - written);
+            if (n < 0) return error.PersistenceFailed;
+            written += @intCast(n);
+        }
+    }
     if (c.ftruncate(fd, @intCast(data.len)) != 0) return error.PersistenceFailed;
 }
 
 fn unlinkPath(path: [*:0]const u8) Error!void {
-    if (c.unlink(path) == -1 and errnoPtr().* != c.ENOENT) return error.PersistenceFailed;
+    if (c.unlink(path) != 0) {
+        if (errnoPtr().* != c.ENOENT) return error.PersistenceFailed;
+    }
 }
 
-fn reset(allocator: std.mem.Allocator, user: []const u8, all: bool) Error!void {
+fn reset(io: std.Io, allocator: std.mem.Allocator, user: []const u8, all: bool) Error!void {
     if (!validPersistDir()) return error.PersistenceFailed;
     const user_z = allocator.dupeZ(u8, user) catch return error.OutOfMemory;
     defer allocator.free(user_z);
+    var user_hash_buf: [17]u8 = undefined;
+    const user_hash = userHash(user, &user_hash_buf);
     var prefix: [c.PATH_MAX]u8 = undefined;
     var path: [c.PATH_MAX]u8 = undefined;
     var prefix_name: []const u8 = "";
     if (all) {
-        _ = c.snprintf(&prefix, prefix.len, "%s/%s_", common.run_path, user_z.ptr);
+        _ = c.snprintf(&prefix, prefix.len, "%s/%s_", common.run_path, user_hash.ptr);
         prefix_name = std.mem.sliceTo(&prefix, 0)[common.run_path.len + 1 ..];
     } else if (ttyPath(user_z.ptr, null, &prefix, prefix.len)) {
         var n = c.strlen(&prefix);
@@ -259,77 +239,116 @@ fn reset(allocator: std.mem.Allocator, user: []const u8, all: bool) Error!void {
         }
     }
     if (prefix_name.len != 0) {
-        const dir = c.opendir(common.run_path);
-        if (dir != null) {
-            defer _ = c.closedir(dir);
-            while (c.readdir(dir)) |entry| {
-                const name = std.mem.span(@as([*:0]const u8, @ptrCast(&entry.*.d_name)));
-                if (!std.mem.startsWith(u8, name, prefix_name)) continue;
-                _ = c.snprintf(&path, path.len, "%s/%s", common.run_path, &entry.*.d_name);
-                try unlinkPath(@ptrCast(&path));
+        var dir = std.Io.Dir.openDirAbsolute(io, common.run_path, .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => return error.PersistenceFailed,
+        };
+        if (dir) |*opened| {
+            defer opened.close(io);
+            var it = opened.iterateAssumeFirstIteration();
+            while (it.next(io) catch return error.PersistenceFailed) |entry| {
+                if (!std.mem.startsWith(u8, entry.name, prefix_name)) continue;
+                if (entry.kind == .sym_link) continue;
+                const full = std.fmt.bufPrintZ(&path, "{s}/{s}", .{ common.run_path, entry.name }) catch return error.PersistenceFailed;
+                try unlinkPath(full.ptr);
             }
-        } else if (errnoPtr().* != c.ENOENT) return error.PersistenceFailed;
+        }
     }
     if (!all and ttyPath(user_z.ptr, null, &path, path.len)) try unlinkPath(@ptrCast(&path));
-    _ = c.snprintf(&path, path.len, "%s/%s_notty", common.run_path, user_z.ptr);
+    _ = c.snprintf(&path, path.len, "%s/%s_notty", common.run_path, user_hash.ptr);
     try unlinkPath(@ptrCast(&path));
 }
 
-pub fn resetPersistence(allocator: std.mem.Allocator, user: []const u8) Error!void {
-    try reset(allocator, user, false);
+pub fn resetPersistence(io: std.Io, allocator: std.mem.Allocator, user: []const u8) Error!void {
+    try reset(io, allocator, user, false);
 }
 
-pub fn resetAllPersistence(allocator: std.mem.Allocator, user: []const u8) Error!void {
-    try reset(allocator, user, true);
+pub fn resetAllPersistence(io: std.Io, allocator: std.mem.Allocator, user: []const u8) Error!void {
+    try reset(io, allocator, user, true);
+}
+
+const AppState = struct {
+    user: [:0]u8,
+};
+
+const PamClient = pam.Pam(AppState);
+
+fn conversation(_: std.mem.Allocator, messages: pam.Messages, app: *AppState) anyerror!void {
+    var it = messages.iter();
+    while (try it.next()) |message| switch (message) {
+        .prompt_echo_off => |prompt| {
+            var prompt_buf: [4096]u8 = undefined;
+            const text = if (std.mem.eql(u8, prompt.message, "Password: ") or std.mem.eql(u8, prompt.message, "Password:"))
+                try std.fmt.bufPrintZ(&prompt_buf, "Password for {s}: ", .{app.user})
+            else
+                try std.fmt.bufPrintZ(&prompt_buf, "{s}", .{prompt.message});
+            const answer = readLine(false, text.ptr) orelse return error.Abort;
+            defer c.free(answer);
+            try prompt.respond(std.mem.span(answer));
+        },
+        .prompt_echo_on => |prompt| {
+            const prompt_z = try std.heap.c_allocator.dupeZ(u8, prompt.message);
+            defer std.heap.c_allocator.free(prompt_z);
+            const answer = readLine(true, prompt_z.ptr) orelse return error.Abort;
+            defer c.free(answer);
+            try prompt.respond(std.mem.span(answer));
+        },
+        .error_msg => |text| {
+            _ = c.fprintf(c.stderr, "%.*s\n", @as(c_int, @intCast(text.len)), text.ptr);
+            _ = c.fflush(c.stderr);
+        },
+        .text_info => |text| {
+            _ = c.fprintf(c.stdout, "%.*s\n", @as(c_int, @intCast(text.len)), text.ptr);
+            _ = c.fflush(c.stdout);
+        },
+    };
 }
 
 pub const Session = struct {
-    handle: ?*c.pam_handle_t = null,
-    session_open: bool = false,
-    credentials_established: bool = false,
+    allocator: std.mem.Allocator,
+    app: *AppState,
+    state: *PamClient.ConvState,
+    client: PamClient,
 
-    pub fn deinit(self: *Session, status: c_int) void {
-        const handle = self.handle orelse return;
-        if (self.session_open) _ = c.pam_close_session(handle, 0);
-        if (self.credentials_established) _ = c.pam_setcred(handle, c.PAM_DELETE_CRED);
-        _ = c.pam_end(handle, status);
-        self.* = .{};
+    pub fn deinit(self: *Session) void {
+        self.client.deinit();
+        self.allocator.free(self.app.user);
+        self.allocator.destroy(self.state);
+        self.allocator.destroy(self.app);
     }
 };
 
+pub fn pamEnvMap(session: *Session) !std.process.Environ.Map {
+    return session.client.createEnvListMap();
+}
+
 pub fn authenticate(allocator: std.mem.Allocator, user: []const u8, key: []const u8, data: []const u8, nopass: bool, persist: c_long) Error!Session {
     const user_z = allocator.dupeZ(u8, user) catch return error.OutOfMemory;
-    defer allocator.free(user_z);
+    errdefer allocator.free(user_z);
     const key_z = allocator.dupeZ(u8, key) catch return error.OutOfMemory;
     defer allocator.free(key_z);
-    const skip = nopass or (persist != 0 and checkPersist(user_z.ptr, key_z.ptr, data, persist));
-    var conv = c.struct_pam_conv{ .conv = conversation, .appdata_ptr = user_z.ptr };
-    var handle: ?*c.pam_handle_t = null;
-    var status = c.pam_start("elev", user_z.ptr, &conv, &handle);
-    if (status != c.PAM_SUCCESS) return error.AuthenticationFailed;
-    const pam_handle = handle.?;
-    errdefer _ = c.pam_end(pam_handle, status);
-    status = c.pam_set_item(pam_handle, c.PAM_RUSER, user_z.ptr);
-    if (status != c.PAM_SUCCESS) return error.AuthenticationFailed;
+    const app = allocator.create(AppState) catch return error.OutOfMemory;
+    errdefer allocator.destroy(app);
+    app.* = .{ .user = user_z };
+    const state = allocator.create(PamClient.ConvState) catch return error.OutOfMemory;
+    errdefer allocator.destroy(state);
+    state.* = .{ .ctx = app, .conv = conversation };
+    var client = PamClient.init(allocator, .{ .service_name = "elev", .state = state, .user = user_z }) catch return error.AuthenticationFailed;
+    errdefer client.deinit();
+    client.setItem(.{ .ruser = user_z }) catch return error.AuthenticationFailed;
     var tty: [c.PATH_MAX]u8 = undefined;
     if (controllingTtyPath(&tty, tty.len)) {
-        status = c.pam_set_item(pam_handle, c.PAM_TTY, &tty);
-        if (status != c.PAM_SUCCESS) return error.AuthenticationFailed;
+        const tty_len = std.mem.indexOfScalar(u8, &tty, 0) orelse return error.AuthenticationFailed;
+        const tty_z: [:0]const u8 = tty[0..tty_len :0];
+        client.setItem(.{ .tty = tty_z }) catch return error.AuthenticationFailed;
     }
-    if (!skip) {
-        status = c.pam_authenticate(pam_handle, 0);
-        if (status != c.PAM_SUCCESS) return error.AuthenticationFailed;
-    }
-    status = c.pam_acct_mgmt(pam_handle, 0);
-    if (status != c.PAM_SUCCESS) return error.AuthenticationFailed;
-    status = c.pam_setcred(pam_handle, c.PAM_ESTABLISH_CRED);
-    if (status != c.PAM_SUCCESS) return error.AuthenticationFailed;
-    errdefer _ = c.pam_setcred(pam_handle, c.PAM_DELETE_CRED);
-    status = c.pam_open_session(pam_handle, 0);
-    if (status != c.PAM_SUCCESS) return error.AuthenticationFailed;
-    errdefer _ = c.pam_close_session(pam_handle, 0);
+    const skip = nopass or (persist != 0 and checkPersist(user_z.ptr, key_z.ptr, data, persist));
+    if (!skip) client.authenticate(.{}) catch return error.AuthenticationFailed;
+    client.accountMgmt(.{}) catch return error.AuthenticationFailed;
+    client.setCred(.{ .action = .establish }) catch return error.AuthenticationFailed;
+    client.openSession(.{}) catch return error.AuthenticationFailed;
     if (persist != 0) try updatePersist(user_z.ptr, key_z.ptr, data);
-    return .{ .handle = pam_handle, .session_open = true, .credentials_established = true };
+    return .{ .allocator = allocator, .app = app, .state = state, .client = client };
 }
 
 fn field(out: *std.ArrayList(u8), allocator: std.mem.Allocator, value: ?[]const u8) !void {
@@ -378,6 +397,15 @@ test "persistence scope serialization matches C field order and format" {
     const got = try serializeCacheScope(std.testing.allocator, &context, &rule);
     defer std.testing.allocator.free(got);
     try std.testing.expectEqualStrings("4:root\n5:alice\n4:root\n7:/bin/id\n0:\n2:-u\n0:\n7:/bin/id\n2:-u\n", got);
+}
+
+test "persistence username hash is fixed-width lowercase hex" {
+    var out: [17]u8 = undefined;
+    const got = userHash("alice", &out);
+    var expected_buf: [32]u8 = undefined;
+    const expected = try std.fmt.bufPrint(&expected_buf, "{x:0>16}", .{hashBytes("alice")});
+    try std.testing.expectEqual(@as(usize, 16), got.len);
+    try std.testing.expectEqualStrings(expected, got);
 }
 
 test "persistence hash matches direct C algorithm transcription" {

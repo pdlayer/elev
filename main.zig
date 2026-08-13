@@ -68,8 +68,8 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(1);
     };
     const current_user = std.mem.span(current.*.pw_name);
-    if (options.reset_timestamp) pam.resetPersistence(allocator, current_user) catch std.process.exit(1);
-    if (options.reset_all_timestamps) pam.resetAllPersistence(allocator, current_user) catch std.process.exit(1);
+    if (options.reset_timestamp) pam.resetPersistence(init.io, allocator, current_user) catch std.process.exit(1);
+    if (options.reset_all_timestamps) pam.resetAllPersistence(init.io, allocator, current_user) catch std.process.exit(1);
     if ((options.reset_timestamp or options.reset_all_timestamps) and options.command.len == 0) return;
 
     var context = common.Context.init(allocator, options.target_user, options.command) catch |err| {
@@ -118,7 +118,7 @@ pub fn main(init: std.process.Init) !void {
         try writeAll(init.io, std.Io.File.stderr(), "elev: auth failed\n");
         std.process.exit(1);
     };
-    defer session.deinit(pam.c.PAM_ABORT);
+    defer session.deinit();
 
     const status = execution.run(allocator, &context, match, &session) catch |err| {
         switch (err) {

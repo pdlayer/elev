@@ -5,6 +5,7 @@ MANDIR?= ${DATADIR}/man
 PAMDIR?= /etc/pam.d
 BASHCOMPDIR?= ${DATADIR}/bash-completion/completions
 ZSHCOMPDIR?= ${DATADIR}/zsh/site-functions
+FISHCOMPDIR?= ${DATADIR}/fish/vendor_completions.d
 RUNTIME_DIR?= /var/run/elev
 DESTDIR?=
 
@@ -32,7 +33,8 @@ test:
 	${ZIG} build test -Doptimize=${OPTIMIZE}
 
 clean:
-	${RM_TREE} zig-out .zig-cache
+	${RM_TREE} zig-out .zig-cache zig-pkg src pkg srcpkg
+	${RM} ${TARGET} *.pkg.tar.*
 
 install: build
 	${MKDIR} ${DESTDIR}${BINDIR}
@@ -45,8 +47,11 @@ install: build
 	${INSTALL_DATA} elev.bash ${DESTDIR}${BASHCOMPDIR}/elev
 	${MKDIR} ${DESTDIR}${ZSHCOMPDIR}
 	${INSTALL_DATA} elev.zsh ${DESTDIR}${ZSHCOMPDIR}/_elev
+	${MKDIR} ${DESTDIR}${FISHCOMPDIR}
+	${INSTALL_DATA} elev.fish ${DESTDIR}${FISHCOMPDIR}/elev.fish
 	${MKDIR} ${DESTDIR}${PAMDIR}
-	${INSTALL_DATA} elev.pam ${DESTDIR}${PAMDIR}/elev
+	test -f ${DESTDIR}${PAMDIR}/elev || ${INSTALL_DATA} elev.pam ${DESTDIR}${PAMDIR}/elev
+	${INSTALL} -d -m 700 ${DESTDIR}${RUNTIME_DIR}
 
 uninstall:
 	${RM} ${DESTDIR}${BINDIR}/${TARGET}
@@ -55,4 +60,5 @@ uninstall:
 	${RM} ${DESTDIR}${MANDIR}/man7/elev.7
 	${RM} ${DESTDIR}${BASHCOMPDIR}/elev
 	${RM} ${DESTDIR}${ZSHCOMPDIR}/_elev
+	${RM} ${DESTDIR}${FISHCOMPDIR}/elev.fish
 	${RM} ${DESTDIR}${PAMDIR}/elev

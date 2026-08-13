@@ -5,7 +5,6 @@ const util = @import("util.zig");
 const c = @cImport({
     @cDefine("_FORTIFY_SOURCE", "0");
     @cInclude("errno.h");
-    @cInclude("fcntl.h");
     @cInclude("limits.h");
     @cInclude("pwd.h");
     @cInclude("stdlib.h");
@@ -107,7 +106,7 @@ fn canonicalizeUser(allocator: std.mem.Allocator, token: []const u8, diag: ?*Dia
     c.__errno_location().* = 0;
     const numeric_uid = c.strtoul(token_z.ptr, &end, 10);
     const pw = if (c.__errno_location().* == 0 and end != null and end[0] == 0)
-        c.getpwuid(@truncate(numeric_uid))
+        if (common.uidFromUnsignedLong(numeric_uid)) |uid| c.getpwuid(uid) else null
     else
         c.getpwnam(token_z.ptr);
     const user = pw orelse return fail(diag, error.UnknownUser, token);
@@ -195,13 +194,7 @@ fn parseRuleLineDiagnostic(allocator: std.mem.Allocator, line: []const u8, diag:
             if (cmd[0] != '/') return fail(diag, error.AbsolutePathRequired, cmd);
             rule.cmd = try allocator.dupe(u8, cmd);
             while (tokens.next() catch return fail(diag, error.UnterminatedToken, null)) |arg| {
-                if (std.mem.eql(u8, arg, "denycmd")) {
-                    if (rule.deny_cmd != null) return fail(diag, error.DuplicateDenyCommand, null);
-                    const denied = (tokens.next() catch return fail(diag, error.MissingDenyCommand, null)) orelse
-                        return fail(diag, error.MissingDenyCommand, null);
-                    rule.deny_cmd = try allocator.dupe(u8, denied);
-                    return rule;
-                }
+                if (std.mem.eql(u8, arg, "denycmd")) return fail(diag, error.UnexpectedToken, arg);
                 if (rule.argc == common.max_argc) return fail(diag, error.TooManyArguments, null);
                 rule.args[rule.argc] = try allocator.dupe(u8, arg);
                 rule.argc += 1;
@@ -276,14 +269,12 @@ fn validateOpenedIdentity(fd: c_int, path: []const u8, path_z: [*:0]const u8, fi
 }
 
 fn openSecureComponent(allocator: std.mem.Allocator, dirfd: c_int, name: []const u8, path: []const u8, final: bool) ConfigError!c_int {
-    const name_z = allocator.dupeZ(u8, name) catch return error.OutOfMemory;
-    defer allocator.free(name_z);
     const path_z = allocator.dupeZ(u8, path) catch return error.OutOfMemory;
     defer allocator.free(path_z);
-    var flags: c_int = c.O_RDONLY | c.O_CLOEXEC | c.O_NOFOLLOW;
-    if (!final) flags |= c.O_DIRECTORY;
-    const fd = c.openat(dirfd, name_z.ptr, flags);
-    if (fd == -1) return fatal("openat: {s}: {s}", .{ path, errnoText() });
+    var flags: std.posix.O = .{ .CLOEXEC = true, .NOFOLLOW = true };
+    if (!final) flags.DIRECTORY = true;
+    const fd = std.posix.openat(dirfd, name, flags, 0) catch
+        return fatal("openat: {s}: {s}", .{ path, errnoText() });
     errdefer _ = c.close(fd);
     try validateOpenedIdentity(fd, path, path_z.ptr, final);
     try validateSecureFd(fd, path, final);
@@ -292,8 +283,8 @@ fn openSecureComponent(allocator: std.mem.Allocator, dirfd: c_int, name: []const
 
 fn openSecureConfig(allocator: std.mem.Allocator, path: []const u8) ConfigError!c_int {
     if (path.len == 0 or path[0] != '/') return fatal("config: absolute path required", .{});
-    var dirfd = c.open("/", c.O_RDONLY | c.O_DIRECTORY | c.O_CLOEXEC);
-    if (dirfd == -1) return fatal("open: /: {s}", .{errnoText()});
+    var dirfd = std.posix.openat(std.posix.AT.FDCWD, "/", .{ .DIRECTORY = true, .CLOEXEC = true }, 0) catch
+        return fatal("open: /: {s}", .{errnoText()});
     errdefer _ = c.close(dirfd);
     try validateSecureFd(dirfd, "/", false);
 
@@ -356,10 +347,9 @@ pub fn parseConfig(allocator: std.mem.Allocator, path: []const u8) ConfigError!R
     defer contents.deinit(allocator);
     var read_buffer: [8192]u8 = undefined;
     while (true) {
-        const count = c.read(fd, &read_buffer, read_buffer.len);
-        if (count < 0) return error.ReadFailed;
+        const count = std.posix.read(fd, &read_buffer) catch return error.ReadFailed;
         if (count == 0) break;
-        contents.appendSlice(allocator, read_buffer[0..@intCast(count)]) catch return error.OutOfMemory;
+        contents.appendSlice(allocator, read_buffer[0..count]) catch return error.OutOfMemory;
     }
     var lines = std.mem.splitScalar(u8, contents.items, '\n');
     var lineno: usize = 0;
@@ -436,6 +426,14 @@ test "parse and match an exact command rule" {
     const command = [_][]const u8{ "/usr/bin/id", "-u" };
     const context = common.Context{ .user = "root", .target_name = "root", .command = &command };
     try std.testing.expect(matchRule(&rule, &context));
+}
+
+test "cmd and denycmd cannot be combined on one rule" {
+    try std.testing.expectError(error.UnexpectedToken, parseRuleLine(std.testing.allocator, "permit root as root cmd /usr/bin/id denycmd /usr/bin/rm"));
+
+    var rule = (try parseRuleLine(std.testing.allocator, "deny root as root denycmd /usr/bin/rm")).?;
+    defer rule.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("/usr/bin/rm", rule.deny_cmd.?);
 }
 
 test "comments and unsafe environment entries" {

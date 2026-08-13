@@ -7,14 +7,12 @@ const util = @import("util.zig");
 const c = @cImport({
     @cDefine("_FORTIFY_SOURCE", "0");
     @cDefine("_GNU_SOURCE", {});
-    @cInclude("dirent.h");
     @cInclude("errno.h");
     @cInclude("fcntl.h");
     @cInclude("grp.h");
     @cInclude("stdio.h");
     @cInclude("stdlib.h");
     @cInclude("string.h");
-    @cInclude("sys/resource.h");
     @cInclude("sys/types.h");
     @cInclude("sys/wait.h");
     @cInclude("syslog.h");
@@ -22,7 +20,6 @@ const c = @cImport({
     @cInclude("unistd.h");
 });
 
-extern fn pipe2(fds: *[2]c_int, flags: c_int) c_int;
 extern fn dprintf(fd: c_int, format: [*:0]const u8, ...) c_int;
 
 fn errnoPtr() *c_int {
@@ -31,57 +28,34 @@ fn errnoPtr() *c_int {
 
 const Terminal = struct {
     fd: c_int = -1,
-    state: c.struct_termios = undefined,
+    state: std.posix.termios = undefined,
     saved: bool = false,
 
     fn save(self: *Terminal) void {
-        self.fd = c.open("/dev/tty", c.O_RDONLY | c.O_CLOEXEC);
+        self.fd = std.posix.openat(std.posix.AT.FDCWD, "/dev/tty", .{ .CLOEXEC = true }, 0) catch -1;
         if (self.fd == -1 and c.isatty(c.STDIN_FILENO) != 0) self.fd = c.STDIN_FILENO;
         if (self.fd == -1) return;
-        if (c.tcgetattr(self.fd, &self.state) == 0) {
-            self.saved = true;
+        self.state = std.posix.tcgetattr(self.fd) catch {
+            if (self.fd != c.STDIN_FILENO) _ = c.close(self.fd);
+            self.fd = -1;
             return;
-        }
-        if (self.fd != c.STDIN_FILENO) _ = c.close(self.fd);
-        self.fd = -1;
+        };
+        self.saved = true;
     }
 
     fn restore(self: *Terminal) void {
         if (!self.saved) return;
-        if (c.tcsetattr(self.fd, c.TCSANOW, &self.state) != 0)
+        std.posix.tcsetattr(self.fd, .NOW, self.state) catch
             c.syslog(c.LOG_WARNING, "failed to restore terminal state: %s", c.strerror(errnoPtr().*));
         if (self.fd != c.STDIN_FILENO) _ = c.close(self.fd);
         self.saved = false;
     }
 };
 
-fn setCloexec(fd: c_int) c_int {
-    const flags = c.fcntl(fd, c.F_GETFD);
-    if (flags == -1) return -1;
-    return c.fcntl(fd, c.F_SETFD, flags | c.FD_CLOEXEC);
-}
-
-fn pipeCloexec(fds: *[2]c_int) c_int {
-    if (builtin.target.os.tag == .linux) {
-        if (pipe2(fds, c.O_CLOEXEC) == 0) return 0;
-        if (errnoPtr().* != c.ENOSYS and errnoPtr().* != c.EINVAL) return -1;
-    }
-    if (c.pipe(fds) != 0) return -1;
-    if (setCloexec(fds[0]) != 0 or setCloexec(fds[1]) != 0) {
-        const saved = errnoPtr().*;
-        _ = c.close(fds[0]);
-        _ = c.close(fds[1]);
-        errnoPtr().* = saved;
-        return -1;
-    }
-    return 0;
-}
-
-fn freePamEnv(env: [*c][*c]u8) void {
-    if (env == null) return;
-    var i: usize = 0;
-    while (env[i] != null) : (i += 1) c.free(env[i]);
-    c.free(@ptrCast(env));
+fn pipeCloexec() ![2]c_int {
+    var fds: [2]c_int = undefined;
+    if (c.pipe2(&fds, c.O_CLOEXEC) != 0) return error.PipeFailed;
+    return fds;
 }
 
 fn saveEnv(name: [*:0]const u8, slot: *?[*:0]u8, saved_errno: *c_int) bool {
@@ -119,21 +93,18 @@ fn clearEnvironment() bool {
     return true;
 }
 
-fn applyPamEnv(env: [*c][*c]u8, saved_errno: *c_int) bool {
-    if (env == null) return true;
-    var i: usize = 0;
-    while (env[i] != null) : (i += 1) {
-        const entry: [*:0]const u8 = @ptrCast(env[i]);
-        const sep = c.strchr(entry, '=') orelse continue;
-        const len: usize = @intCast(@intFromPtr(sep) - @intFromPtr(entry));
-        if (len == 0 or len >= 256) continue;
-        const name_slice = entry[0..len];
-        if (!util.isSafeKeepenvName(name_slice)) continue;
+fn applyPamEnv(env: *const std.process.Environ.Map, saved_errno: *c_int) bool {
+    for (env.keys(), env.values()) |name_slice, value_slice| {
+        if (name_slice.len == 0 or name_slice.len >= 256 or !util.isSafeKeepenvName(name_slice)) continue;
         var name: [256]u8 = undefined;
-        @memcpy(name[0..len], name_slice);
-        name[len] = 0;
-        const value: [*:0]const u8 = @ptrCast(sep + 1);
-        if (!safeSetenv(@ptrCast(&name), value)) {
+        @memcpy(name[0..name_slice.len], name_slice);
+        name[name_slice.len] = 0;
+        const value = std.heap.c_allocator.dupeZ(u8, value_slice) catch {
+            saved_errno.* = c.ENOMEM;
+            return false;
+        };
+        defer std.heap.c_allocator.free(value);
+        if (!safeSetenv(@ptrCast(&name), value.ptr)) {
             saved_errno.* = errnoPtr().*;
             return false;
         }
@@ -141,7 +112,7 @@ fn applyPamEnv(env: [*c][*c]u8, saved_errno: *c_int) bool {
     return true;
 }
 
-fn secureEnv(rule: *const common.Rule, context: *const common.Context, env: [*c][*c]u8) bool {
+fn secureEnv(rule: *const common.Rule, context: *const common.Context, env: *const std.process.Environ.Map) bool {
     var keep: [common.max_env_keep]?[*:0]u8 = [_]?[*:0]u8{null} ** common.max_env_keep;
     var term: ?[*:0]u8 = null;
     var saved_errno: c_int = 0;
@@ -149,7 +120,6 @@ fn secureEnv(rule: *const common.Rule, context: *const common.Context, env: [*c]
     defer {
         for (&keep) |value| if (value) |p| c.free(p);
         if (term) |p| c.free(p);
-        freePamEnv(env);
         if (!ok and saved_errno != 0) errnoPtr().* = saved_errno;
     }
 
@@ -205,9 +175,27 @@ fn secureEnv(rule: *const common.Rule, context: *const common.Context, env: [*c]
     return true;
 }
 
-fn writeErrno(fd: c_int, err: c_int) void {
-    var value = err;
-    while (c.write(fd, &value, @sizeOf(c_int)) == -1 and errnoPtr().* == c.EINTR) {}
+fn writeExecStatus(fd: c_int, status: u8) void {
+    const bytes = @as([*]const u8, @ptrCast(&status))[0..1];
+    _ = if (c.write(fd, bytes.ptr, bytes.len) < 0) {};
+}
+
+const ExecStatus = union(enum) {
+    succeeded,
+    failed: u8,
+    protocol_failure,
+};
+
+fn readExecStatus(fd: c_int) ExecStatus {
+    var value: u8 = undefined;
+    const bytes: [*]u8 = @ptrCast(&value);
+    var received: usize = 0;
+    while (received < @sizeOf(u8)) {
+        const count = std.posix.read(fd, bytes[received..@sizeOf(u8)]) catch return .protocol_failure;
+        if (count == 0) return if (received == 0) .succeeded else .protocol_failure;
+        received += count;
+    }
+    return .{ .failed = value };
 }
 
 fn childDie(message: [*:0]const u8, err: c_int) noreturn {
@@ -216,35 +204,23 @@ fn childDie(message: [*:0]const u8, err: c_int) noreturn {
 }
 
 fn childFail(fds: *[2]c_int, err: c_int, message: [*:0]const u8) noreturn {
-    writeErrno(fds[1], err);
+    writeExecStatus(fds[1], 125);
     childDie(message, err);
 }
 
 fn closeFdsExcept(keep: c_int) void {
-    const dir = c.opendir("/proc/self/fd");
-    if (dir != null) {
-        const dir_fd = c.dirfd(dir);
-        while (c.readdir(dir)) |entry| {
-            var end: [*c]u8 = null;
-            errnoPtr().* = 0;
-            const name: [*:0]u8 = @ptrCast(&entry.*.d_name);
-            const fd = c.strtol(name, &end, 10);
-            if (errnoPtr().* != 0 or end == name or end[0] != 0) continue;
-            if (fd > 2 and fd != keep and fd != dir_fd) _ = c.close(@intCast(fd));
-        }
-        _ = c.closedir(dir);
-        return;
-    }
-    var limit: c.struct_rlimit = undefined;
-    const max: c_long = if (c.getrlimit(c.RLIMIT_NOFILE, &limit) == 0 and limit.rlim_cur != c.RLIM_INFINITY) @intCast(limit.rlim_cur) else 1024;
-    var fd: c_long = 3;
-    while (fd < max) {
+    const limit = std.posix.getrlimit(.NOFILE) catch null;
+    const max: std.posix.rlim_t = if (limit) |value|
+        if (value.cur != std.posix.RLIM.INFINITY) value.cur else 1024
+    else
+        1024;
+    var fd: std.posix.rlim_t = 3;
+    while (fd < max) : (fd += 1) {
         if (fd != keep) _ = c.close(@intCast(fd));
-        fd += 1;
     }
 }
 
-fn runChild(context: *const common.Context, rule: *const common.Rule, env: [*c][*c]u8, fds: *[2]c_int, argv: [*c][*c]u8, target_name: [*:0]const u8) noreturn {
+fn runChild(context: *const common.Context, rule: *const common.Rule, env: *const std.process.Environ.Map, fds: *[2]c_int, argv: [*c][*c]u8, target_name: [*:0]const u8) noreturn {
     _ = c.close(fds[0]);
     if (c.initgroups(target_name, context.target_gid) != 0) childFail(fds, errnoPtr().*, "initgroups");
     if (c.setgid(context.target_gid) != 0) childFail(fds, errnoPtr().*, "setgid");
@@ -252,22 +228,32 @@ fn runChild(context: *const common.Context, rule: *const common.Rule, env: [*c][
     if (!secureEnv(rule, context, env)) childFail(fds, errnoPtr().*, "secure_env");
     closeFdsExcept(fds[1]);
     const command: [*:0]const u8 = @ptrCast(argv[0]);
-    if (c.strchr(command, '/') != null) _ = c.execv(command, argv) else _ = c.execvp(command, argv);
-    const exec_errno = errnoPtr().*;
-    writeErrno(fds[1], exec_errno);
-    _ = dprintf(c.STDERR_FILENO, "elev: exec: %s: %s\n", command, c.strerror(exec_errno));
+    const rc = if (std.mem.indexOfScalar(u8, std.mem.span(command), '/') != null)
+        c.execve(command, argv, environ)
+    else
+        c.execvpe(command, argv, environ);
+    _ = rc;
+    const err = errnoPtr().*;
+    const status: u8 = if (err == c.ENOENT or err == c.ENOTDIR) 127 else if (err == c.EACCES or err == c.EPERM or err == c.EISDIR) 126 else 125;
+    writeExecStatus(fds[1], status);
+    _ = dprintf(c.STDERR_FILENO, "elev: exec failed: %s\n", command);
     c._exit(1);
+}
+
+fn waitStatus(status: u32) c_int {
+    if (std.posix.W.IFEXITED(status)) return std.posix.W.EXITSTATUS(status);
+    if (std.posix.W.IFSIGNALED(status)) return 128 + @as(c_int, @intCast(@intFromEnum(std.posix.W.TERMSIG(status))));
+    return 1;
 }
 
 fn waitChild(pid: c.pid_t) c_int {
     var status: c_int = undefined;
-    while (c.waitpid(pid, &status, 0) == -1) if (errnoPtr().* != c.EINTR) {
-        _ = dprintf(c.STDERR_FILENO, "elev: waitpid: %s\n", c.strerror(errnoPtr().*));
+    while (c.waitpid(pid, &status, 0) == -1) {
+        if (errnoPtr().* == c.EINTR) continue;
+        _ = dprintf(c.STDERR_FILENO, "elev: waitpid failed\n");
         c.exit(1);
-    };
-    if (c.WIFEXITED(status)) return c.WEXITSTATUS(status);
-    if (c.WIFSIGNALED(status)) return 128 + c.WTERMSIG(status);
-    return 1;
+    }
+    return waitStatus(@bitCast(status));
 }
 
 pub const RunError = error{ OutOfMemory, PipeFailed, ForkFailed };
@@ -291,43 +277,57 @@ pub fn run(allocator: std.mem.Allocator, context: *const common.Context, rule: *
     const user = allocator.dupeZ(u8, context.user) catch return error.OutOfMemory;
     defer allocator.free(user);
 
-    var env: [*c][*c]u8 = null;
-    if (session.handle) |handle| env = pam.c.pam_getenvlist(handle);
+    var env = pam.pamEnvMap(session) catch return error.OutOfMemory;
+    defer env.deinit();
     var terminal = Terminal{};
     terminal.save();
-    var fds = [2]c_int{ -1, -1 };
-    if (pipeCloexec(&fds) == -1) {
-        freePamEnv(env);
-        session.deinit(pam.c.PAM_ABORT);
+    var fds = pipeCloexec() catch {
+        session.deinit();
         terminal.restore();
         return error.PipeFailed;
-    }
+    };
     const pid = c.fork();
     if (pid == -1) {
         _ = c.close(fds[0]);
         _ = c.close(fds[1]);
-        freePamEnv(env);
-        session.deinit(pam.c.PAM_ABORT);
+        session.deinit();
         terminal.restore();
         return error.ForkFailed;
     }
-    if (pid == 0) runChild(context, rule, env, &fds, argv.items.ptr, target_name.ptr);
+    if (pid == 0) runChild(context, rule, &env, &fds, argv.items.ptr, target_name.ptr);
 
     _ = c.close(fds[1]);
-    var exec_errno: c_int = 0;
-    if (c.read(fds[0], &exec_errno, @sizeOf(c_int)) == 0)
-        c.syslog(c.LOG_INFO, "started: %s as %s: %s", user.ptr, target_name.ptr, argv.items[0])
-    else
-        c.syslog(c.LOG_WARNING, "start failed: %s as %s: %s: %s", user.ptr, target_name.ptr, argv.items[0], c.strerror(exec_errno));
+    switch (readExecStatus(fds[0])) {
+        .succeeded => c.syslog(c.LOG_INFO, "started: %s as %s: %s", user.ptr, target_name.ptr, argv.items[0]),
+        .failed => |exec_status| c.syslog(c.LOG_WARNING, "start failed: %s as %s: %s: status %u", user.ptr, target_name.ptr, argv.items[0], @as(c_uint, exec_status)),
+        .protocol_failure => c.syslog(c.LOG_WARNING, "start status pipe failed: %s as %s: %s", user.ptr, target_name.ptr, argv.items[0]),
+    }
     _ = c.close(fds[0]);
-    freePamEnv(env);
     const status = waitChild(pid);
     terminal.restore();
-    session.deinit(if (status == 0) pam.c.PAM_SUCCESS else pam.c.PAM_ABORT);
+    session.deinit();
     return status;
 }
 
-test "path component detection follows C strchr behavior" {
-    try std.testing.expect(c.strchr("/bin/id", '/') != null);
-    try std.testing.expect(c.strchr("id", '/') == null);
+test "path component detection" {
+    try std.testing.expect(std.mem.indexOfScalar(u8, "/bin/id", '/') != null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, "id", '/') == null);
+}
+
+test "exec status pipe distinguishes EOF, full status, and success" {
+    var fds = try pipeCloexec();
+    _ = c.close(fds[1]);
+    try std.testing.expect(readExecStatus(fds[0]) == .succeeded);
+    _ = c.close(fds[0]);
+
+    fds = try pipeCloexec();
+    writeExecStatus(fds[1], 127);
+    _ = c.close(fds[1]);
+    try std.testing.expectEqual(@as(u8, 127), readExecStatus(fds[0]).failed);
+    _ = c.close(fds[0]);
+}
+
+test "wait status preserves exits and signals" {
+    try std.testing.expectEqual(@as(c_int, 7), waitStatus(7 << 8));
+    try std.testing.expectEqual(@as(c_int, 128 + 15), waitStatus(15));
 }

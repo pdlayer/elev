@@ -45,6 +45,10 @@ pub const Rule = struct {
 
 pub const ContextError = error{ CurrentUserLookupFailed, GroupsLookupFailed, UnknownTargetUser, OutOfMemory };
 
+pub fn uidFromUnsignedLong(value: c_ulong) ?c.uid_t {
+    return std.math.cast(c.uid_t, value);
+}
+
 /// Owned Zig equivalent of C's `struct context`. `target_user` and `command`
 /// borrow the command-line storage; all passwd/group results are copied.
 pub const Context = struct {
@@ -56,7 +60,7 @@ pub const Context = struct {
     target_user: []const u8 = "root",
     target_uid: c.uid_t = 0,
     target_gid: c.gid_t = 0,
-    target_name: []const u8,
+    target_name: [:0]const u8,
     target_home: []const u8 = "/",
     target_shell: []const u8 = "/bin/sh",
     command: []const []const u8,
@@ -97,13 +101,13 @@ pub const Context = struct {
         c.__errno_location().* = 0;
         const numeric_uid = c.strtoul(target_z.ptr, &end, 10);
         const pw = if (c.__errno_location().* == 0 and end != null and end[0] == 0)
-            c.getpwuid(@truncate(numeric_uid))
+            if (uidFromUnsignedLong(numeric_uid)) |uid| c.getpwuid(uid) else null
         else
             c.getpwnam(target_z.ptr);
         const target = pw orelse return error.UnknownTargetUser;
         result.target_uid = target.*.pw_uid;
         result.target_gid = target.*.pw_gid;
-        result.target_name = try allocator.dupe(u8, std.mem.span(target.*.pw_name));
+        result.target_name = try allocator.dupeZ(u8, std.mem.span(target.*.pw_name));
         errdefer allocator.free(result.target_name);
         result.target_home = try allocator.dupe(u8, if (target.*.pw_dir) |p| std.mem.span(p) else "/");
         errdefer allocator.free(result.target_home);
@@ -121,3 +125,11 @@ pub const Context = struct {
         allocator.free(self.target_shell);
     }
 };
+
+test "numeric UIDs are checked before conversion to uid_t" {
+    try std.testing.expectEqual(@as(c.uid_t, 0), uidFromUnsignedLong(0).?);
+    const uid_max = std.math.maxInt(c.uid_t);
+    try std.testing.expectEqual(uid_max, uidFromUnsignedLong(@intCast(uid_max)).?);
+    if (@bitSizeOf(c_ulong) > @bitSizeOf(c.uid_t))
+        try std.testing.expect(uidFromUnsignedLong(@as(c_ulong, @intCast(uid_max)) + 1) == null);
+}

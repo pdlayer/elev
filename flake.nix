@@ -23,7 +23,7 @@
 
             src = ./.;
 
-            nativeBuildInputs = [ pkgs.gnumake pkgs.stdenv.cc ];
+            nativeBuildInputs = [ pkgs.gnumake pkgs.stdenv.cc pkgs.zig ];
             buildInputs = pkgs.lib.optionals (!pkgs.stdenv.isDarwin) [ pkgs.pam ];
 
             buildPhase = ''
@@ -46,7 +46,7 @@
         in
         {
           default = pkgs.mkShell {
-            nativeBuildInputs = [ pkgs.gnumake pkgs.stdenv.cc ];
+            nativeBuildInputs = [ pkgs.gnumake pkgs.stdenv.cc pkgs.zig ];
             buildInputs = pkgs.lib.optionals (!pkgs.stdenv.isDarwin) [ pkgs.pam ];
           };
         });
