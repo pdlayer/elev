@@ -31,9 +31,9 @@ const Terminal = struct {
     state: std.posix.termios = undefined,
     saved: bool = false,
 
-    fn save(self: *Terminal) void {
+    fn save(self: *Terminal, io: std.Io) void {
         self.fd = std.posix.openat(std.posix.AT.FDCWD, "/dev/tty", .{ .CLOEXEC = true }, 0) catch -1;
-        if (self.fd == -1 and c.isatty(c.STDIN_FILENO) != 0) self.fd = c.STDIN_FILENO;
+        if (self.fd == -1 and (std.Io.File.stdin().isTty(io) catch false)) self.fd = c.STDIN_FILENO;
         if (self.fd == -1) return;
         self.state = std.posix.tcgetattr(self.fd) catch {
             if (self.fd != c.STDIN_FILENO) _ = c.close(self.fd);
@@ -258,7 +258,7 @@ fn waitChild(pid: c.pid_t) c_int {
 
 pub const RunError = error{ OutOfMemory, PipeFailed, ForkFailed };
 
-pub fn run(allocator: std.mem.Allocator, context: *const common.Context, rule: *const common.Rule, session: *pam.Session) RunError!c_int {
+pub fn run(io: std.Io, allocator: std.mem.Allocator, context: *const common.Context, rule: *const common.Rule, session: *pam.Session) RunError!c_int {
     var z_args = std.ArrayList([:0]u8).empty;
     defer {
         for (z_args.items) |arg| allocator.free(arg);
@@ -280,7 +280,7 @@ pub fn run(allocator: std.mem.Allocator, context: *const common.Context, rule: *
     var env = pam.pamEnvMap(session) catch return error.OutOfMemory;
     defer env.deinit();
     var terminal = Terminal{};
-    terminal.save();
+    terminal.save(io);
     var fds = pipeCloexec() catch {
         session.deinit();
         terminal.restore();

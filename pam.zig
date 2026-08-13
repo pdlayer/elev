@@ -27,20 +27,20 @@ fn isMode(st: c.struct_stat, kind: c.mode_t) bool {
     return (st.st_mode & c.S_IFMT) == kind;
 }
 
-fn openPromptFd() c_int {
+fn openPromptFd(io: std.Io) c_int {
     const fd = std.posix.openat(std.posix.AT.FDCWD, "/dev/tty", .{ .CLOEXEC = true }, 0) catch -1;
     if (fd != -1) return fd;
-    if (c.isatty(c.STDIN_FILENO) == 0) return -1;
+    if (!(std.Io.File.stdin().isTty(io) catch false)) return -1;
     return c.STDIN_FILENO;
 }
 
-fn controllingTtyPath(buf: [*c]u8, len: usize) bool {
+fn controllingTtyPath(io: std.Io, buf: [*c]u8, len: usize) bool {
     var tty: ?[*:0]u8 = null;
     const fd = std.posix.openat(std.posix.AT.FDCWD, "/dev/tty", .{ .CLOEXEC = true }, 0) catch -1;
     if (fd != -1) {
         tty = c.ttyname(fd);
         _ = c.close(fd);
-    } else if (c.isatty(c.STDIN_FILENO) != 0) {
+    } else if (std.Io.File.stdin().isTty(io) catch false) {
         tty = c.ttyname(c.STDIN_FILENO);
     }
     const value = tty orelse return false;
@@ -62,13 +62,13 @@ fn readFail(fd: c_int, stream: ?*c.FILE, line: [*c]u8, old: *const std.posix.ter
     return null;
 }
 
-fn readLine(echo: bool, prompt: ?[*:0]const u8) ?[*:0]u8 {
+fn readLine(io: std.Io, echo: bool, prompt: ?[*:0]const u8) ?[*:0]u8 {
     var old: std.posix.termios = undefined;
     var changed = false;
     var line: [*c]u8 = null;
     var cap: usize = 0;
     var stream: ?*c.FILE = null;
-    const fd = openPromptFd();
+    const fd = openPromptFd(io);
     if (fd == -1) return null;
     if (prompt) |p| if (c.fputs(p, c.stderr) == c.EOF) return readFail(fd, stream, line, &old, changed);
     _ = c.fflush(c.stderr);
@@ -106,9 +106,9 @@ fn userHash(user: []const u8, out: *[17]u8) [:0]const u8 {
     return std.fmt.bufPrintZ(out, "{x:0>16}", .{hashBytes(user)}) catch unreachable;
 }
 
-fn ttyPath(user: [*:0]const u8, scope: ?[*:0]const u8, out: [*c]u8, len: usize) bool {
+fn ttyPath(io: std.Io, user: [*:0]const u8, scope: ?[*:0]const u8, out: [*c]u8, len: usize) bool {
     var raw: [c.PATH_MAX]u8 = undefined;
-    if (!controllingTtyPath(&raw, raw.len)) return false;
+    if (!controllingTtyPath(io, &raw, raw.len)) return false;
     var tty: [*:0]u8 = @ptrCast(&raw);
     if (c.strncmp(tty, "/dev/", 5) == 0) tty += 5;
     var user_hash_buf: [17]u8 = undefined;
@@ -156,10 +156,10 @@ pub fn timeoutValid(limit: c_long, now: c.time_t, modified: c.time_t) bool {
     return limit >= 0 and now != -1 and modified <= now and now - modified <= limit;
 }
 
-fn checkPersist(user: [*:0]const u8, key: [*:0]const u8, data: []const u8, limit: c_long) bool {
+fn checkPersist(io: std.Io, user: [*:0]const u8, key: [*:0]const u8, data: []const u8, limit: c_long) bool {
     if (!validPersistDir()) return false;
     var path: [c.PATH_MAX]u8 = undefined;
-    if (!ttyPath(user, key, &path, path.len)) return false;
+    if (!ttyPath(io, user, key, &path, path.len)) return false;
     var st: c.struct_stat = undefined;
     if (c.lstat(&path, &st) != 0 or !validPersistFile(&st)) return false;
     const fd = openExisting(@ptrCast(&path), c.O_RDONLY | c.O_CLOEXEC);
@@ -178,7 +178,7 @@ fn checkPersist(user: [*:0]const u8, key: [*:0]const u8, data: []const u8, limit
     return offset == data.len and timeoutValid(limit, c.time(null), st.st_mtim.tv_sec);
 }
 
-fn updatePersist(user: [*:0]const u8, key: [*:0]const u8, data: []const u8) Error!void {
+fn updatePersist(io: std.Io, user: [*:0]const u8, key: [*:0]const u8, data: []const u8) Error!void {
     if (!validPersistDir()) return error.PersistenceFailed;
     const old = c.umask(0o077);
     if (c.mkdir(common.run_path, 0o700) != 0) {
@@ -190,7 +190,7 @@ fn updatePersist(user: [*:0]const u8, key: [*:0]const u8, data: []const u8) Erro
     _ = c.umask(old);
     if (!validPersistDir()) return error.PersistenceFailed;
     var path: [c.PATH_MAX]u8 = undefined;
-    if (!ttyPath(user, key, &path, path.len)) return;
+    if (!ttyPath(io, user, key, &path, path.len)) return;
     const private = c.umask(0o077);
     var fd = c.open(&path, c.O_RDWR | c.O_CREAT | c.O_EXCL | c.O_CLOEXEC, @as(c.mode_t, 0o600));
     _ = c.umask(private);
@@ -229,7 +229,7 @@ fn reset(io: std.Io, allocator: std.mem.Allocator, user: []const u8, all: bool) 
     if (all) {
         _ = c.snprintf(&prefix, prefix.len, "%s/%s_", common.run_path, user_hash.ptr);
         prefix_name = std.mem.sliceTo(&prefix, 0)[common.run_path.len + 1 ..];
-    } else if (ttyPath(user_z.ptr, null, &prefix, prefix.len)) {
+    } else if (ttyPath(io, user_z.ptr, null, &prefix, prefix.len)) {
         var n = c.strlen(&prefix);
         if (n + 1 < prefix.len) {
             prefix[n] = '_';
@@ -254,7 +254,7 @@ fn reset(io: std.Io, allocator: std.mem.Allocator, user: []const u8, all: bool) 
             }
         }
     }
-    if (!all and ttyPath(user_z.ptr, null, &path, path.len)) try unlinkPath(@ptrCast(&path));
+    if (!all and ttyPath(io, user_z.ptr, null, &path, path.len)) try unlinkPath(@ptrCast(&path));
     _ = c.snprintf(&path, path.len, "%s/%s_notty", common.run_path, user_hash.ptr);
     try unlinkPath(@ptrCast(&path));
 }
@@ -268,6 +268,7 @@ pub fn resetAllPersistence(io: std.Io, allocator: std.mem.Allocator, user: []con
 }
 
 const AppState = struct {
+    io: std.Io,
     user: [:0]u8,
 };
 
@@ -282,14 +283,14 @@ fn conversation(_: std.mem.Allocator, messages: pam.Messages, app: *AppState) an
                 try std.fmt.bufPrintZ(&prompt_buf, "Password for {s}: ", .{app.user})
             else
                 try std.fmt.bufPrintZ(&prompt_buf, "{s}", .{prompt.message});
-            const answer = readLine(false, text.ptr) orelse return error.Abort;
+            const answer = readLine(app.io, false, text.ptr) orelse return error.Abort;
             defer c.free(answer);
             try prompt.respond(std.mem.span(answer));
         },
         .prompt_echo_on => |prompt| {
             const prompt_z = try std.heap.c_allocator.dupeZ(u8, prompt.message);
             defer std.heap.c_allocator.free(prompt_z);
-            const answer = readLine(true, prompt_z.ptr) orelse return error.Abort;
+            const answer = readLine(app.io, true, prompt_z.ptr) orelse return error.Abort;
             defer c.free(answer);
             try prompt.respond(std.mem.span(answer));
         },
@@ -322,14 +323,14 @@ pub fn pamEnvMap(session: *Session) !std.process.Environ.Map {
     return session.client.createEnvListMap();
 }
 
-pub fn authenticate(allocator: std.mem.Allocator, user: []const u8, key: []const u8, data: []const u8, nopass: bool, persist: c_long) Error!Session {
+pub fn authenticate(io: std.Io, allocator: std.mem.Allocator, user: []const u8, key: []const u8, data: []const u8, nopass: bool, persist: c_long) Error!Session {
     const user_z = allocator.dupeZ(u8, user) catch return error.OutOfMemory;
     errdefer allocator.free(user_z);
     const key_z = allocator.dupeZ(u8, key) catch return error.OutOfMemory;
     defer allocator.free(key_z);
     const app = allocator.create(AppState) catch return error.OutOfMemory;
     errdefer allocator.destroy(app);
-    app.* = .{ .user = user_z };
+    app.* = .{ .io = io, .user = user_z };
     const state = allocator.create(PamClient.ConvState) catch return error.OutOfMemory;
     errdefer allocator.destroy(state);
     state.* = .{ .ctx = app, .conv = conversation };
@@ -337,17 +338,17 @@ pub fn authenticate(allocator: std.mem.Allocator, user: []const u8, key: []const
     errdefer client.deinit();
     client.setItem(.{ .ruser = user_z }) catch return error.AuthenticationFailed;
     var tty: [c.PATH_MAX]u8 = undefined;
-    if (controllingTtyPath(&tty, tty.len)) {
+    if (controllingTtyPath(io, &tty, tty.len)) {
         const tty_len = std.mem.indexOfScalar(u8, &tty, 0) orelse return error.AuthenticationFailed;
         const tty_z: [:0]const u8 = tty[0..tty_len :0];
         client.setItem(.{ .tty = tty_z }) catch return error.AuthenticationFailed;
     }
-    const skip = nopass or (persist != 0 and checkPersist(user_z.ptr, key_z.ptr, data, persist));
+    const skip = nopass or (persist != 0 and checkPersist(io, user_z.ptr, key_z.ptr, data, persist));
     if (!skip) client.authenticate(.{}) catch return error.AuthenticationFailed;
     client.accountMgmt(.{}) catch return error.AuthenticationFailed;
     client.setCred(.{ .action = .establish }) catch return error.AuthenticationFailed;
     client.openSession(.{}) catch return error.AuthenticationFailed;
-    if (persist != 0) try updatePersist(user_z.ptr, key_z.ptr, data);
+    if (persist != 0) try updatePersist(io, user_z.ptr, key_z.ptr, data);
     return .{ .allocator = allocator, .app = app, .state = state, .client = client };
 }
 

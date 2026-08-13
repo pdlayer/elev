@@ -113,14 +113,14 @@ pub fn main(init: std.process.Init) !void {
     defer allocator.free(scope_data);
     var scope_buffer: [32]u8 = undefined;
     const scope = pam.buildCacheScope(scope_data, &scope_buffer);
-    var session = pam.authenticate(allocator, context.user, scope, scope_data, match.nopass, match.persist) catch {
+    var session = pam.authenticate(init.io, allocator, context.user, scope, scope_data, match.nopass, match.persist) catch {
         c.syslog(c.LOG_WARNING, "auth failed: %s as %s", current.*.pw_name, context.target_name.ptr);
         try writeAll(init.io, std.Io.File.stderr(), "elev: auth failed\n");
         std.process.exit(1);
     };
     defer session.deinit();
 
-    const status = execution.run(allocator, &context, match, &session) catch |err| {
+    const status = execution.run(init.io, allocator, &context, match, &session) catch |err| {
         switch (err) {
             error.PipeFailed => try writeAll(init.io, std.Io.File.stderr(), "elev: pipe\n"),
             error.ForkFailed => try writeAll(init.io, std.Io.File.stderr(), "elev: fork\n"),
