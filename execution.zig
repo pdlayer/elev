@@ -112,13 +112,65 @@ fn applyPamEnv(env: *const std.process.Environ.Map, saved_errno: *c_int) bool {
     return true;
 }
 
+fn applySetenvMap(rule: *const common.Rule, caller: *const std.process.Environ.Map, target: *std.process.Environ.Map) !void {
+    for (rule.setenv[0..rule.setenv_count]) |item_opt| {
+        const item = item_opt.?;
+        switch (item.action) {
+            .copy => if (caller.get(item.name)) |value| try target.put(item.name, value) else target.remove(item.name),
+            .remove => target.remove(item.name),
+            .literal => try target.put(item.name, item.value.?),
+            .copy_from => if (caller.get(item.value.?)) |value| try target.put(item.name, value) else target.remove(item.name),
+        }
+    }
+}
+
+fn applySetenv(rule: *const common.Rule, values: *const [common.max_setenv]?[*:0]u8, saved_errno: *c_int) bool {
+    for (rule.setenv[0..rule.setenv_count], 0..) |item_opt, i| {
+        const item = item_opt.?;
+        const name = std.heap.c_allocator.dupeZ(u8, item.name) catch {
+            saved_errno.* = c.ENOMEM;
+            return false;
+        };
+        defer std.heap.c_allocator.free(name);
+        switch (item.action) {
+            .literal => {
+                const value_z = std.heap.c_allocator.dupeZ(u8, item.value.?) catch {
+                    saved_errno.* = c.ENOMEM;
+                    return false;
+                };
+                defer std.heap.c_allocator.free(value_z);
+                if (!safeSetenv(name.ptr, value_z.ptr)) {
+                    saved_errno.* = errnoPtr().*;
+                    return false;
+                }
+            },
+            .copy, .copy_from => if (values[i]) |value| {
+                if (!safeSetenv(name.ptr, value)) {
+                    saved_errno.* = errnoPtr().*;
+                    return false;
+                }
+            } else if (c.unsetenv(name.ptr) != 0) {
+                saved_errno.* = errnoPtr().*;
+                return false;
+            },
+            .remove => if (c.unsetenv(name.ptr) != 0) {
+                saved_errno.* = errnoPtr().*;
+                return false;
+            },
+        }
+    }
+    return true;
+}
+
 fn secureEnv(rule: *const common.Rule, context: *const common.Context, env: *const std.process.Environ.Map) bool {
     var keep: [common.max_env_keep]?[*:0]u8 = [_]?[*:0]u8{null} ** common.max_env_keep;
     var term: ?[*:0]u8 = null;
+    var setenv_values: [common.max_setenv]?[*:0]u8 = [_]?[*:0]u8{null} ** common.max_setenv;
     var saved_errno: c_int = 0;
     var ok = false;
     defer {
         for (&keep) |value| if (value) |p| c.free(p);
+        for (&setenv_values) |value| if (value) |p| c.free(p);
         if (term) |p| c.free(p);
         if (!ok and saved_errno != 0) errnoPtr().* = saved_errno;
     }
@@ -132,6 +184,20 @@ fn secureEnv(rule: *const common.Rule, context: *const common.Context, env: *con
         if (!saveEnv(@ptrCast(&buf), &keep[i], &saved_errno)) return false;
     }
     if (!saveEnv("TERM", &term, &saved_errno)) return false;
+    for (rule.setenv[0..rule.setenv_count], 0..) |item_opt, i| {
+        const item = item_opt.?;
+        const source = switch (item.action) {
+            .copy => item.name,
+            .copy_from => item.value.?,
+            .remove, .literal => continue,
+        };
+        const source_z = std.heap.c_allocator.dupeZ(u8, source) catch {
+            saved_errno = c.ENOMEM;
+            return false;
+        };
+        defer std.heap.c_allocator.free(source_z);
+        if (!saveEnv(source_z.ptr, &setenv_values[i], &saved_errno)) return false;
+    }
     if (!clearEnvironment()) {
         saved_errno = errnoPtr().*;
         return false;
@@ -171,6 +237,7 @@ fn secureEnv(rule: *const common.Rule, context: *const common.Context, env: *con
         saved_errno = errnoPtr().*;
         return false;
     }
+    if (!applySetenv(rule, &setenv_values, &saved_errno)) return false;
     ok = true;
     return true;
 }
@@ -258,6 +325,10 @@ fn waitChild(pid: c.pid_t) c_int {
 
 pub const RunError = error{ OutOfMemory, PipeFailed, ForkFailed };
 
+fn shouldLogSuccess(rule: *const common.Rule) bool {
+    return !rule.nolog;
+}
+
 pub fn run(io: std.Io, allocator: std.mem.Allocator, context: *const common.Context, rule: *const common.Rule, session: *pam.Session) RunError!c_int {
     var z_args = std.ArrayList([:0]u8).empty;
     defer {
@@ -298,7 +369,8 @@ pub fn run(io: std.Io, allocator: std.mem.Allocator, context: *const common.Cont
 
     _ = c.close(fds[1]);
     switch (readExecStatus(fds[0])) {
-        .succeeded => c.syslog(c.LOG_INFO, "started: %s as %s: %s", user.ptr, target_name.ptr, argv.items[0]),
+        .succeeded => if (shouldLogSuccess(rule))
+            c.syslog(c.LOG_INFO, "started: %s as %s: %s", user.ptr, target_name.ptr, argv.items[0]),
         .failed => |exec_status| c.syslog(c.LOG_WARNING, "start failed: %s as %s: %s: status %u", user.ptr, target_name.ptr, argv.items[0], @as(c_uint, exec_status)),
         .protocol_failure => c.syslog(c.LOG_WARNING, "start status pipe failed: %s as %s: %s", user.ptr, target_name.ptr, argv.items[0]),
     }
@@ -307,6 +379,14 @@ pub fn run(io: std.Io, allocator: std.mem.Allocator, context: *const common.Cont
     terminal.restore();
     session.deinit();
     return status;
+}
+
+test "nolog suppresses only the successful execution audit" {
+    const base = common.Rule{ .rule_type = .permit, .who = @constCast("alice"), .as_user = @constCast("root") };
+    try std.testing.expect(shouldLogSuccess(&base));
+    var quiet = base;
+    quiet.nolog = true;
+    try std.testing.expect(!shouldLogSuccess(&quiet));
 }
 
 test "path component detection" {
@@ -330,4 +410,35 @@ test "exec status pipe distinguishes EOF, full status, and success" {
 test "wait status preserves exits and signals" {
     try std.testing.expectEqual(@as(c_int, 7), waitStatus(7 << 8));
     try std.testing.expectEqual(@as(c_int, 128 + 15), waitStatus(15));
+}
+
+test "setenv is a final overlay over defaults and keepenv using caller snapshot" {
+    const allocator = std.testing.allocator;
+    var caller = std.process.Environ.Map.init(allocator);
+    defer caller.deinit();
+    try caller.put("PATH", "/caller/bin");
+    try caller.put("TERM", "caller-term");
+    try caller.put("SOURCE", "snapshot");
+
+    var target = std.process.Environ.Map.init(allocator);
+    defer target.deinit();
+    try target.put("PATH", common.safe_path);
+    try target.put("TERM", "kept-term");
+    try target.put("HOME", "/root");
+    try target.put("MISSING", "default");
+
+    var rule = common.Rule{ .rule_type = .permit, .who = @constCast("root"), .as_user = @constCast("root") };
+    rule.setenv[0] = .{ .name = @constCast("PATH"), .action = .literal, .value = @constCast("/rule/bin") };
+    rule.setenv[1] = .{ .name = @constCast("TERM"), .action = .copy };
+    rule.setenv[2] = .{ .name = @constCast("HOME"), .action = .remove };
+    rule.setenv[3] = .{ .name = @constCast("COPIED"), .action = .copy_from, .value = @constCast("SOURCE") };
+    rule.setenv[4] = .{ .name = @constCast("MISSING"), .action = .copy_from, .value = @constCast("ABSENT") };
+    rule.setenv_count = 5;
+
+    try applySetenvMap(&rule, &caller, &target);
+    try std.testing.expectEqualStrings("/rule/bin", target.get("PATH").?);
+    try std.testing.expectEqualStrings("caller-term", target.get("TERM").?);
+    try std.testing.expect(target.get("HOME") == null);
+    try std.testing.expectEqualStrings("snapshot", target.get("COPIED").?);
+    try std.testing.expect(target.get("MISSING") == null);
 }

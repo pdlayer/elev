@@ -42,8 +42,17 @@ Prefer small allowlists over broad user or group grants.
 .IP \(bu 3
 Treat \fBnopass\fR as a strong trust decision.
 .IP \(bu 3
+Use \fBnolog\fR only when successful command audit entries are intentionally unwanted. It does not suppress denials, authentication failures, TTY requirements, execution failures, or other security events.
+.IP \(bu 3
 Use \fBkeepenv\fR sparingly; only \fBTERM\fR, \fBLANG\fR, \fBLANGUAGE\fR, and
 \fBLC_\fR locale variables can be preserved.
+.IP \(bu 3
+Treat \fBsetenv\fR as a privileged final overlay.  It can override the secure
+\fBPATH\fR and target identity defaults, so use literal values or narrowly
+chosen caller variables.  elev still rejects loader and language/runtime
+injection targets such as \fBLD_*\fR, \fBDYLD_*\fR, \fBPYTHON*\fR, and
+\fBRUBY*\fR.  A referenced source is read from the unchanged caller
+environment, never from an earlier \fBsetenv\fR result.
 .IP \(bu 3
 Prefer exact command paths in rules. Bare command names at invocation time are
 resolved only through \fBelev\fR's fixed secure \fBPATH\fR.
@@ -63,3 +72,14 @@ Use \fBelev -k\fR to invalidate cached authentication for the current user and T
 .BR elev (5),
 .BR bwrap (1),
 .BR pam (8)
+
+.SH CONCURRENT AUTHENTICATION
+Interactive PAM conversations for the same invoking user and controlling terminal
+are serialized.  A waiting invocation rechecks a configured
+.B persist
+credential after it acquires the terminal authentication lock, so a successful
+concurrent authentication can satisfy it without a second password prompt.
+The lock is released before the requested command starts; invocations on other
+terminals and
+.B nopass
+rules are not serialized.

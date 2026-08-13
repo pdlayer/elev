@@ -28,11 +28,16 @@ pub const ParseError = error{
     AbsolutePathRequired,
     UnterminatedToken,
     UnterminatedKeepenv,
+    UnterminatedSetenv,
     InvalidDuration,
     InvalidKeepenv,
+    InvalidSetenv,
     UnsafeKeepenv,
+    UnsafeSetenv,
+    DuplicateSetenv,
     TooManyArguments,
     TooManyKeepenv,
+    TooManySetenv,
     OutOfMemory,
 };
 
@@ -133,9 +138,21 @@ fn parseRuleLineDiagnostic(allocator: std.mem.Allocator, line: []const u8, diag:
 
     var persist: c_long = 0;
     var nopass = false;
+    var nolog = false;
     var keepenv: [common.max_env_keep]?[]u8 = [_]?[]u8{null} ** common.max_env_keep;
     var keepenv_count: usize = 0;
-    errdefer for (keepenv[0..keepenv_count]) |value| allocator.free(value.?);
+    var setenv: [common.max_setenv]?common.Setenv = [_]?common.Setenv{null} ** common.max_setenv;
+    var setenv_count: usize = 0;
+    var has_setenv = false;
+    var environment_owned_by_rule = false;
+    errdefer if (!environment_owned_by_rule) {
+        for (keepenv[0..keepenv_count]) |value| allocator.free(value.?);
+        for (setenv[0..setenv_count]) |item_opt| {
+            const item = item_opt.?;
+            allocator.free(item.name);
+            if (item.value) |value| allocator.free(value);
+        }
+    };
 
     var subject: ?[]const u8 = null;
     while (tokens.next() catch return fail(diag, error.UnterminatedToken, null)) |token| {
@@ -145,6 +162,8 @@ fn parseRuleLineDiagnostic(allocator: std.mem.Allocator, line: []const u8, diag:
             persist = parseDuration(token[8..]) catch return fail(diag, error.InvalidDuration, token[8..]);
         } else if (std.mem.eql(u8, token, "nopass")) {
             nopass = true;
+        } else if (std.mem.eql(u8, token, "nolog")) {
+            nolog = true;
         } else if (std.mem.eql(u8, token, "keepenv")) {
             const list = (tokens.next() catch return fail(diag, error.UnterminatedKeepenv, null)) orelse
                 return fail(diag, error.InvalidKeepenv, null);
@@ -157,6 +176,40 @@ fn parseRuleLineDiagnostic(allocator: std.mem.Allocator, line: []const u8, diag:
                 if (!util.isSafeKeepenvName(name)) return fail(diag, error.UnsafeKeepenv, name);
                 keepenv[keepenv_count] = try allocator.dupe(u8, name);
                 keepenv_count += 1;
+            }
+        } else if (std.mem.eql(u8, token, "setenv")) {
+            if (has_setenv) return fail(diag, error.DuplicateSetenv, null);
+            has_setenv = true;
+            const list = (tokens.next() catch return fail(diag, error.UnterminatedSetenv, null)) orelse
+                return fail(diag, error.InvalidSetenv, null);
+            if (list.len < 2 or list[0] != '{' or list[list.len - 1] != '}')
+                return fail(diag, error.InvalidSetenv, null);
+            var entries = std.mem.tokenizeAny(u8, list[1 .. list.len - 1], ", ");
+            while (entries.next()) |entry| {
+                if (setenv_count == common.max_setenv) return fail(diag, error.TooManySetenv, null);
+                var action: common.SetenvAction = .copy;
+                var name = entry;
+                var value: ?[]const u8 = null;
+                if (entry[0] == '-') {
+                    action = .remove;
+                    name = entry[1..];
+                } else if (std.mem.indexOfScalar(u8, entry, '=')) |eq| {
+                    name = entry[0..eq];
+                    value = entry[eq + 1 ..];
+                    action = if (value.?.len != 0 and value.?[0] == '$') .copy_from else .literal;
+                }
+                if (!util.validEnvName(name)) return fail(diag, error.InvalidSetenv, name);
+                if (util.isForbiddenEnvName(name)) return fail(diag, error.UnsafeSetenv, name);
+                if (action == .copy_from) {
+                    const source = value.?[1..];
+                    if (!util.validEnvName(source)) return fail(diag, error.InvalidSetenv, source);
+                    value = source;
+                }
+                const owned_name = try allocator.dupe(u8, name);
+                errdefer allocator.free(owned_name);
+                const owned_value = if (value) |v| try allocator.dupe(u8, v) else null;
+                setenv[setenv_count] = .{ .name = owned_name, .action = action, .value = owned_value };
+                setenv_count += 1;
             }
         } else {
             subject = token;
@@ -181,10 +234,14 @@ fn parseRuleLineDiagnostic(allocator: std.mem.Allocator, line: []const u8, diag:
         .is_group = is_group,
         .as_user = canonical_target,
         .nopass = nopass,
+        .nolog = nolog,
         .persist = persist,
         .keepenv = keepenv,
         .keepenv_count = keepenv_count,
+        .setenv = setenv,
+        .setenv_count = setenv_count,
     };
+    environment_owned_by_rule = true;
     errdefer rule.deinit(allocator);
 
     while (tokens.next() catch return fail(diag, error.UnterminatedToken, null)) |token| {
@@ -326,14 +383,22 @@ fn reportParseError(lineno: usize, diag: Diagnostic) void {
         error.AbsolutePathRequired => std.debug.print(prefix ++ "absolute path required: {s}\n", .{ lineno, diag.value.? }),
         error.UnterminatedToken => std.debug.print(prefix ++ "unterminated token\n", .{lineno}),
         error.UnterminatedKeepenv => std.debug.print(prefix ++ "unterminated keepenv list\n", .{lineno}),
+        error.UnterminatedSetenv => std.debug.print(prefix ++ "unterminated setenv list\n", .{lineno}),
         error.InvalidDuration => std.debug.print(prefix ++ "invalid persist duration: {s}\n", .{ lineno, diag.value.? }),
         error.InvalidKeepenv => if (diag.value) |value|
             std.debug.print(prefix ++ "invalid keepenv name: {s}\n", .{ lineno, value })
         else
             std.debug.print(prefix ++ "keepenv requires a braced list\n", .{lineno}),
+        error.InvalidSetenv => if (diag.value) |value|
+            std.debug.print(prefix ++ "invalid setenv name: {s}\n", .{ lineno, value })
+        else
+            std.debug.print(prefix ++ "setenv requires a braced list\n", .{lineno}),
         error.UnsafeKeepenv => std.debug.print(prefix ++ "unsafe keepenv name: {s}\n", .{ lineno, diag.value.? }),
+        error.UnsafeSetenv => std.debug.print(prefix ++ "unsafe setenv target: {s}\n", .{ lineno, diag.value.? }),
+        error.DuplicateSetenv => std.debug.print(prefix ++ "duplicate setenv block\n", .{lineno}),
         error.TooManyArguments => std.debug.print(prefix ++ "too many command arguments\n", .{lineno}),
         error.TooManyKeepenv => std.debug.print(prefix ++ "too many keepenv entries\n", .{lineno}),
+        error.TooManySetenv => std.debug.print(prefix ++ "too many setenv entries\n", .{lineno}),
         error.OutOfMemory => {},
     }
 }
@@ -416,16 +481,29 @@ test "duration parser preserves elev units" {
 
 test "parse and match an exact command rule" {
     const allocator = std.testing.allocator;
-    var rule = (try parseRuleLine(allocator, "permit persist=5m nopass keepenv {TERM,LC_ALL} root as root cmd /usr/bin/id -u,--user")).?;
+    var rule = (try parseRuleLine(allocator, "permit persist=5m nopass nolog keepenv {TERM,LC_ALL} root as root cmd /usr/bin/id -u,--user")).?;
     defer rule.deinit(allocator);
     try std.testing.expectEqual(common.RuleType.permit, rule.rule_type);
     try std.testing.expectEqual(@as(i64, 300), rule.persist);
     try std.testing.expect(rule.nopass);
+    try std.testing.expect(rule.nolog);
     try std.testing.expectEqual(@as(usize, 2), rule.keepenv_count);
 
     const command = [_][]const u8{ "/usr/bin/id", "-u" };
     const context = common.Context{ .user = "root", .target_name = "root", .command = &command };
     try std.testing.expect(matchRule(&rule, &context));
+}
+
+test "nolog defaults to false and survives rule matching" {
+    const allocator = std.testing.allocator;
+    var rule = (try parseRuleLine(allocator, "permit root as root cmd /usr/bin/id")).?;
+    defer rule.deinit(allocator);
+    try std.testing.expect(!rule.nolog);
+
+    const command = [_][]const u8{"/usr/bin/id"};
+    const context = common.Context{ .user = "root", .target_name = "root", .command = &command };
+    try std.testing.expect(matchRule(&rule, &context));
+    try std.testing.expect(!rule.nolog);
 }
 
 test "cmd and denycmd cannot be combined on one rule" {
@@ -439,4 +517,35 @@ test "cmd and denycmd cannot be combined on one rule" {
 test "comments and unsafe environment entries" {
     try std.testing.expect((try parseRuleLine(std.testing.allocator, " # comment")) == null);
     try std.testing.expectError(error.UnsafeKeepenv, parseRuleLine(std.testing.allocator, "permit keepenv {PATH} alice as root cmd /usr/bin/id"));
+}
+
+test "setenv parses all forms and remains owned by the matched rule" {
+    const allocator = std.testing.allocator;
+    var rule = (try parseRuleLine(allocator, "permit nopass keepenv {TERM} setenv {TERM -DISPLAY PATH=/custom EMPTY= COPIED=$SOURCE DOLLAR=x$SOURCE} root as root cmd /usr/bin/env")).?;
+    defer rule.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 6), rule.setenv_count);
+    try std.testing.expectEqual(common.SetenvAction.copy, rule.setenv[0].?.action);
+    try std.testing.expectEqual(common.SetenvAction.remove, rule.setenv[1].?.action);
+    try std.testing.expectEqualStrings("/custom", rule.setenv[2].?.value.?);
+    try std.testing.expectEqualStrings("", rule.setenv[3].?.value.?);
+    try std.testing.expectEqual(common.SetenvAction.copy_from, rule.setenv[4].?.action);
+    try std.testing.expectEqualStrings("SOURCE", rule.setenv[4].?.value.?);
+    try std.testing.expectEqual(common.SetenvAction.literal, rule.setenv[5].?.action);
+    try std.testing.expectEqualStrings("x$SOURCE", rule.setenv[5].?.value.?);
+
+    const command = [_][]const u8{"/usr/bin/env"};
+    const context = common.Context{ .user = "root", .target_name = "root", .command = &command };
+    try std.testing.expect(matchRule(&rule, &context));
+    try std.testing.expectEqualStrings("PATH", rule.setenv[2].?.name);
+}
+
+test "setenv defaults empty and rejects invalid, unsafe, and duplicate blocks" {
+    var rule = (try parseRuleLine(std.testing.allocator, "permit root as root")).?;
+    defer rule.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 0), rule.setenv_count);
+    try std.testing.expectError(error.InvalidSetenv, parseRuleLine(std.testing.allocator, "permit setenv {1BAD=x} root as root"));
+    try std.testing.expectError(error.InvalidSetenv, parseRuleLine(std.testing.allocator, "permit setenv {OK=$1BAD} root as root"));
+    try std.testing.expectError(error.InvalidSetenv, parseRuleLine(std.testing.allocator, "permit setenv {-} root as root"));
+    try std.testing.expectError(error.UnsafeSetenv, parseRuleLine(std.testing.allocator, "permit setenv {LD_PRELOAD=x} root as root"));
+    try std.testing.expectError(error.DuplicateSetenv, parseRuleLine(std.testing.allocator, "permit setenv {A=x} setenv {B=y} root as root"));
 }

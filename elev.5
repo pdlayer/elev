@@ -33,10 +33,13 @@ Allows the execution if all matchers in the rule are met.
 Explicitly forbids the execution.
 
 .SS Options
-Options modify the behavior of a \fBpermit\fR rule.
+Options modify rule behavior and may be combined.
 .TP
 \fBnopass\fR
 Do not prompt the user for a password. Authentication is automatically considered successful.
+.TP
+\fBnolog\fR
+Suppress the syslog entry for successful command execution. Denials, authentication failures, TTY requirements, execution failures, and other security or failure events are still logged.
 .TP
 \fBpersist\fR[\fB=\fR\fIduration\fR]
 Enable authentication caching. After a successful login, the user won't be prompted for a password for the specified \fIduration\fR.
@@ -55,6 +58,25 @@ override it at build time.
 \fBkeepenv {\fR\fIVARS\fR\fB}\fR
 Allows preserving specific environment variables from the user's session. \fIVARS\fR is a comma-separated list.
 Only a small safe set is accepted: \fBTERM\fR, \fBLANG\fR, \fBLANGUAGE\fR, and variables whose names start with \fBLC_\fR. Any other name is rejected as a configuration error.
+.TP
+\fBsetenv {\fR [\fIVAR\fR ...] [\fIVAR=value\fR ...] \fB}\fR
+Apply a final rule-controlled environment overlay after the default, PAM, and
+\fBkeepenv\fR environment has been constructed.  A bare \fIVAR\fR copies it
+from the original invoking environment if present; \fB-\fR\fIVAR\fR removes
+it; \fIVAR\fR\fB=\fR\fIvalue\fR sets a literal value (including the empty
+value); and \fIVAR\fR\fB=$\fR\fIOTHER\fR copies \fIOTHER\fR from the
+unchanged original invoking environment.  If that source is absent, the target
+is removed.  The dollar-sign form is recognized only when \fB$\fR is the first
+character of the value; for example, \fBX=x$Y\fR is literal.  At most one
+\fBsetenv\fR block is allowed per rule.
+.PP
+Target and referenced source names must be valid environment variable names.
+\fBsetenv\fR may deliberately override defaults such as \fBPATH\fR,
+\fBHOME\fR, \fBUSER\fR, \fBLOGNAME\fR, and \fBSHELL\fR.  Dangerous loader
+and language/runtime injection variables remain an elev security boundary and
+are rejected as setenv targets (including the \fBLD_\fR, \fBDYLD_\fR,
+\fBPYTHON\fR, and \fBRUBY\fR families).  Source variables may have any valid
+name because their values are copied only into an allowed target.
 
 .SS Matchers
 .TP
@@ -85,6 +107,9 @@ Allow \fBuser1\fR to run as any user, caching their password for 1 hour.
 .TP
 \fBpermit nopass user2 as root cmd /usr/bin/apt update\fR
 Allow \fBuser2\fR to run only \fBapt update\fR as root without a password.
+.TP
+\fBpermit nopass nolog :wheel as root cmd /usr/bin/id\fR
+Allow members of \fBwheel\fR to run \fBid\fR without authentication or a successful-execution syslog entry; failures remain logged.
 
 .SH FILES
 .I /etc/elev/conf

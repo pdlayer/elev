@@ -16,8 +16,17 @@ pub const safe_path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/
 pub const default_persist_seconds: c_long = 300;
 pub const max_argc: usize = 64;
 pub const max_env_keep: usize = 64;
+pub const max_setenv: usize = 64;
 
 pub const RuleType = enum { permit, deny };
+
+pub const SetenvAction = enum { copy, remove, literal, copy_from };
+
+pub const Setenv = struct {
+    name: []u8,
+    action: SetenvAction,
+    value: ?[]u8 = null,
+};
 
 pub const Rule = struct {
     rule_type: RuleType,
@@ -29,9 +38,12 @@ pub const Rule = struct {
     args: [max_argc]?[]u8 = [_]?[]u8{null} ** max_argc,
     argc: usize = 0,
     nopass: bool = false,
+    nolog: bool = false,
     persist: c_long = 0,
     keepenv: [max_env_keep]?[]u8 = [_]?[]u8{null} ** max_env_keep,
     keepenv_count: usize = 0,
+    setenv: [max_setenv]?Setenv = [_]?Setenv{null} ** max_setenv,
+    setenv_count: usize = 0,
 
     pub fn deinit(self: *Rule, allocator: std.mem.Allocator) void {
         allocator.free(self.who);
@@ -40,6 +52,11 @@ pub const Rule = struct {
         if (self.deny_cmd) |value| allocator.free(value);
         for (self.args[0..self.argc]) |value| allocator.free(value.?);
         for (self.keepenv[0..self.keepenv_count]) |value| allocator.free(value.?);
+        for (self.setenv[0..self.setenv_count]) |item_opt| {
+            const item = item_opt.?;
+            allocator.free(item.name);
+            if (item.value) |value| allocator.free(value);
+        }
     }
 };
 

@@ -11,13 +11,16 @@ pub const c = @cImport({
     @cInclude("stdio.h");
     @cInclude("stdlib.h");
     @cInclude("string.h");
+    @cInclude("sys/file.h");
     @cInclude("sys/stat.h");
+    @cInclude("sys/sysmacros.h");
+    @cInclude("sys/wait.h");
     @cInclude("termios.h");
     @cInclude("time.h");
     @cInclude("unistd.h");
 });
 
-pub const Error = error{ AuthenticationFailed, OutOfMemory, PersistenceFailed };
+pub const Error = error{ AuthenticationFailed, AuthenticationCoordinationFailed, OutOfMemory, PersistenceFailed };
 
 fn errnoPtr() *c_int {
     return c.__errno_location();
@@ -55,14 +58,35 @@ fn restoreTerminal(fd: c_int, old: *const std.posix.termios, changed: bool) void
     _ = c.fflush(c.stderr);
 }
 
-fn readFail(fd: c_int, stream: ?*c.FILE, line: [*c]u8, old: *const std.posix.termios, changed: bool) ?[*:0]u8 {
+fn wipeAllocation(allocation: []u8) void {
+    std.crypto.secureZero(u8, @volatileCast(allocation));
+}
+
+fn wipeAndFree(line: [*c]u8, capacity: usize) void {
+    if (line == null) return;
+    wipeAllocation(line[0..capacity]);
+    c.free(line);
+}
+
+const OwnedLine = struct {
+    ptr: [*c]u8,
+    bytes: []u8,
+    capacity: usize,
+
+    fn deinit(self: *OwnedLine) void {
+        wipeAndFree(self.ptr, self.capacity);
+        self.* = undefined;
+    }
+};
+
+fn readFail(fd: c_int, stream: ?*c.FILE, line: [*c]u8, capacity: usize, old: *const std.posix.termios, changed: bool) ?OwnedLine {
     restoreTerminal(fd, old, changed);
     if (stream != null and stream != c.stdin) _ = c.fclose(stream) else if (fd != -1 and fd != c.STDIN_FILENO) _ = c.close(fd);
-    c.free(line);
+    wipeAndFree(line, capacity);
     return null;
 }
 
-fn readLine(io: std.Io, echo: bool, prompt: ?[*:0]const u8) ?[*:0]u8 {
+fn readLine(io: std.Io, echo: bool, prompt: ?[*:0]const u8) ?OwnedLine {
     var old: std.posix.termios = undefined;
     var changed = false;
     var line: [*c]u8 = null;
@@ -70,25 +94,29 @@ fn readLine(io: std.Io, echo: bool, prompt: ?[*:0]const u8) ?[*:0]u8 {
     var stream: ?*c.FILE = null;
     const fd = openPromptFd(io);
     if (fd == -1) return null;
-    if (prompt) |p| if (c.fputs(p, c.stderr) == c.EOF) return readFail(fd, stream, line, &old, changed);
+    if (prompt) |p| if (c.fputs(p, c.stderr) == c.EOF) return readFail(fd, stream, line, cap, &old, changed);
     _ = c.fflush(c.stderr);
     if (!echo) {
-        old = std.posix.tcgetattr(fd) catch return readFail(fd, stream, line, &old, changed);
+        old = std.posix.tcgetattr(fd) catch return readFail(fd, stream, line, cap, &old, changed);
         var new = old;
         new.lflag.ECHO = false;
-        std.posix.tcsetattr(fd, .FLUSH, new) catch return readFail(fd, stream, line, &old, changed);
+        std.posix.tcsetattr(fd, .FLUSH, new) catch return readFail(fd, stream, line, cap, &old, changed);
         changed = true;
     }
     if (fd == c.STDIN_FILENO) stream = c.stdin else {
         stream = c.fdopen(fd, "r");
-        if (stream == null) return readFail(fd, stream, line, &old, changed);
+        if (stream == null) return readFail(fd, stream, line, cap, &old, changed);
     }
     const count = c.getline(&line, &cap, stream);
-    if (count == -1) return readFail(fd, stream, line, &old, changed);
-    if (count > 0 and line[@intCast(count - 1)] == '\n') line[@intCast(count - 1)] = 0;
+    if (count == -1) return readFail(fd, stream, line, cap, &old, changed);
+    var len: usize = @intCast(count);
+    if (len > 0 and line[len - 1] == '\n') {
+        len -= 1;
+        line[len] = 0;
+    }
     restoreTerminal(fd, &old, changed);
     if (stream != null and stream != c.stdin) _ = c.fclose(stream);
-    return @ptrCast(line);
+    return .{ .ptr = line, .bytes = line[0..len], .capacity = cap };
 }
 
 fn passwordPrompt(user: ?[*:0]const u8, prompt: ?[*:0]const u8) ?[*:0]u8 {
@@ -135,6 +163,91 @@ fn validPersistFile(st: *const c.struct_stat) bool {
     return isMode(st.*, c.S_IFREG) and st.st_uid == 0 and (st.st_mode & (c.S_IRWXG | c.S_IRWXO)) == 0;
 }
 
+fn ensureRuntimeDir() Error!void {
+    if (!validPersistDir()) return error.PersistenceFailed;
+    const old = c.umask(0o077);
+    if (c.mkdir(common.run_path, 0o700) != 0 and errnoPtr().* != c.EEXIST) {
+        _ = c.umask(old);
+        return error.PersistenceFailed;
+    }
+    _ = c.umask(old);
+    if (!validPersistDir()) return error.PersistenceFailed;
+}
+
+fn controllingTtyDevice(io: std.Io) ?c.dev_t {
+    var close_fd = false;
+    var fd = std.posix.openat(std.posix.AT.FDCWD, "/dev/tty", .{ .CLOEXEC = true }, 0) catch -1;
+    if (fd != -1) {
+        close_fd = true;
+    } else {
+        if (!(std.Io.File.stdin().isTty(io) catch false)) return null;
+        fd = c.STDIN_FILENO;
+    }
+    defer {
+        if (close_fd) _ = c.close(fd);
+    }
+    var st: c.struct_stat = undefined;
+    if (c.fstat(fd, &st) != 0 or !isMode(st, c.S_IFCHR)) return null;
+    return st.st_rdev;
+}
+
+fn authLockPath(io: std.Io, user: []const u8, out: *[c.PATH_MAX]u8) Error![:0]const u8 {
+    const device = controllingTtyDevice(io) orelse return error.AuthenticationCoordinationFailed;
+    var user_hash_buf: [17]u8 = undefined;
+    const user_hash = userHash(user, &user_hash_buf);
+    return std.fmt.bufPrintZ(out, "{s}/auth_{s}_{x}_{x}", .{
+        common.run_path,
+        user_hash,
+        c.major(device),
+        c.minor(device),
+    }) catch return error.AuthenticationCoordinationFailed;
+}
+
+const AuthLock = struct {
+    fd: c_int,
+
+    fn open(path: [*:0]const u8, expected_uid: c.uid_t) Error!AuthLock {
+        const old = c.umask(0o077);
+        const fd = c.open(path, c.O_RDWR | c.O_CREAT | c.O_CLOEXEC | c.O_NOFOLLOW, @as(c.mode_t, 0o600));
+        _ = c.umask(old);
+        if (fd == -1) return error.AuthenticationCoordinationFailed;
+        errdefer _ = c.close(fd);
+        var st: c.struct_stat = undefined;
+        if (c.fstat(fd, &st) != 0 or !isMode(st, c.S_IFREG) or st.st_uid != expected_uid or
+            (st.st_mode & (c.S_IRWXG | c.S_IRWXO)) != 0)
+            return error.AuthenticationCoordinationFailed;
+        return .{ .fd = fd };
+    }
+
+    fn acquire(self: *AuthLock) Error!void {
+        while (c.flock(self.fd, c.LOCK_EX) != 0) {
+            if (errnoPtr().* != c.EINTR) return error.AuthenticationCoordinationFailed;
+        }
+    }
+
+    fn tryAcquire(self: *AuthLock) Error!bool {
+        while (c.flock(self.fd, c.LOCK_EX | c.LOCK_NB) != 0) {
+            if (errnoPtr().* == c.EINTR) continue;
+            if (errnoPtr().* == c.EWOULDBLOCK or errnoPtr().* == c.EAGAIN) return false;
+            return error.AuthenticationCoordinationFailed;
+        }
+        return true;
+    }
+
+    fn deinit(self: *AuthLock) void {
+        // close(2) drops flock locks even after an error or process termination.
+        _ = c.close(self.fd);
+        self.fd = -1;
+    }
+};
+
+fn coordinateAuthentication(path: [*:0]const u8, expected_uid: c.uid_t, flow: anytype) Error!void {
+    var lock = try AuthLock.open(path, expected_uid);
+    defer lock.deinit();
+    try lock.acquire();
+    try flow.finish(flow.persistValid());
+}
+
 fn openExisting(path: [*:0]const u8, flags: c_int) c_int {
     var before: c.struct_stat = undefined;
     if (c.lstat(path, &before) != 0) return -1;
@@ -179,16 +292,7 @@ fn checkPersist(io: std.Io, user: [*:0]const u8, key: [*:0]const u8, data: []con
 }
 
 fn updatePersist(io: std.Io, user: [*:0]const u8, key: [*:0]const u8, data: []const u8) Error!void {
-    if (!validPersistDir()) return error.PersistenceFailed;
-    const old = c.umask(0o077);
-    if (c.mkdir(common.run_path, 0o700) != 0) {
-        if (errnoPtr().* != c.EEXIST) {
-            _ = c.umask(old);
-            return error.PersistenceFailed;
-        }
-    }
-    _ = c.umask(old);
-    if (!validPersistDir()) return error.PersistenceFailed;
+    try ensureRuntimeDir();
     var path: [c.PATH_MAX]u8 = undefined;
     if (!ttyPath(io, user, key, &path, path.len)) return;
     const private = c.umask(0o077);
@@ -283,16 +387,16 @@ fn conversation(_: std.mem.Allocator, messages: pam.Messages, app: *AppState) an
                 try std.fmt.bufPrintZ(&prompt_buf, "Password for {s}: ", .{app.user})
             else
                 try std.fmt.bufPrintZ(&prompt_buf, "{s}", .{prompt.message});
-            const answer = readLine(app.io, false, text.ptr) orelse return error.Abort;
-            defer c.free(answer);
-            try prompt.respond(std.mem.span(answer));
+            var answer = readLine(app.io, false, text.ptr) orelse return error.Abort;
+            defer answer.deinit();
+            try prompt.respond(answer.bytes);
         },
         .prompt_echo_on => |prompt| {
             const prompt_z = try std.heap.c_allocator.dupeZ(u8, prompt.message);
             defer std.heap.c_allocator.free(prompt_z);
-            const answer = readLine(app.io, true, prompt_z.ptr) orelse return error.Abort;
-            defer c.free(answer);
-            try prompt.respond(std.mem.span(answer));
+            var answer = readLine(app.io, true, prompt_z.ptr) orelse return error.Abort;
+            defer answer.deinit();
+            try prompt.respond(answer.bytes);
         },
         .error_msg => |text| {
             _ = c.fprintf(c.stderr, "%.*s\n", @as(c_int, @intCast(text.len)), text.ptr);
@@ -323,6 +427,27 @@ pub fn pamEnvMap(session: *Session) !std.process.Environ.Map {
     return session.client.createEnvListMap();
 }
 
+const AuthFlow = struct {
+    io: std.Io,
+    client: *PamClient,
+    user: [*:0]const u8,
+    key: [*:0]const u8,
+    data: []const u8,
+    persist: c_long,
+
+    fn persistValid(self: *AuthFlow) bool {
+        return self.persist != 0 and checkPersist(self.io, self.user, self.key, self.data, self.persist);
+    }
+
+    fn finish(self: *AuthFlow, skip_authenticate: bool) Error!void {
+        if (!skip_authenticate) self.client.authenticate(.{}) catch return error.AuthenticationFailed;
+        self.client.accountMgmt(.{}) catch return error.AuthenticationFailed;
+        self.client.setCred(.{ .action = .establish }) catch return error.AuthenticationFailed;
+        self.client.openSession(.{}) catch return error.AuthenticationFailed;
+        if (self.persist != 0) try updatePersist(self.io, self.user, self.key, self.data);
+    }
+};
+
 pub fn authenticate(io: std.Io, allocator: std.mem.Allocator, user: []const u8, key: []const u8, data: []const u8, nopass: bool, persist: c_long) Error!Session {
     const user_z = allocator.dupeZ(u8, user) catch return error.OutOfMemory;
     errdefer allocator.free(user_z);
@@ -343,12 +468,19 @@ pub fn authenticate(io: std.Io, allocator: std.mem.Allocator, user: []const u8, 
         const tty_z: [:0]const u8 = tty[0..tty_len :0];
         client.setItem(.{ .tty = tty_z }) catch return error.AuthenticationFailed;
     }
-    const skip = nopass or (persist != 0 and checkPersist(io, user_z.ptr, key_z.ptr, data, persist));
-    if (!skip) client.authenticate(.{}) catch return error.AuthenticationFailed;
-    client.accountMgmt(.{}) catch return error.AuthenticationFailed;
-    client.setCred(.{ .action = .establish }) catch return error.AuthenticationFailed;
-    client.openSession(.{}) catch return error.AuthenticationFailed;
-    if (persist != 0) try updatePersist(io, user_z.ptr, key_z.ptr, data);
+    var flow = AuthFlow{ .io = io, .client = &client, .user = user_z.ptr, .key = key_z.ptr, .data = data, .persist = persist };
+    const skip_initial = nopass or flow.persistValid();
+    if (skip_initial) {
+        try flow.finish(true);
+    } else {
+        try ensureRuntimeDir();
+        var lock_path_buf: [c.PATH_MAX]u8 = undefined;
+        const lock_path = try authLockPath(io, user, &lock_path_buf);
+        // Recheck persistence only after this TTY's conversation lock is held.
+        // The lock covers PAM conversation/session setup and cache publication,
+        // but is closed before execution.run can fork or exec the command.
+        try coordinateAuthentication(lock_path.ptr, 0, &flow);
+    }
     return .{ .allocator = allocator, .app = app, .state = state, .client = client };
 }
 
@@ -390,6 +522,15 @@ pub fn buildCacheScope(bytes: []const u8, out: *[32]u8) []const u8 {
     return std.fmt.bufPrint(out, "{x:0>16}", .{hashBytes(bytes)}) catch unreachable;
 }
 
+test "secure cleanup wipes the full allocation capacity" {
+    var allocation: [32]u8 = [_]u8{0xa5} ** 32;
+    @memcpy(allocation[0..6], "secret");
+    const logical = allocation[0..6];
+    try std.testing.expectEqualStrings("secret", logical);
+    wipeAllocation(&allocation);
+    try std.testing.expectEqualSlices(u8, &([_]u8{0} ** 32), &allocation);
+}
+
 test "persistence scope serialization matches C field order and format" {
     var rule = common.Rule{ .rule_type = .permit, .who = @constCast("alice"), .as_user = @constCast("root"), .cmd = @constCast("/bin/id") };
     rule.args[0] = @constCast("-u");
@@ -425,4 +566,186 @@ test "persistence timeout preserves C boundaries" {
     try std.testing.expect(!timeoutValid(299, 1000, 700));
     try std.testing.expect(!timeoutValid(300, 1000, 1001));
     try std.testing.expect(!timeoutValid(-1, 1000, 900));
+}
+
+fn testWriteByte(fd: c_int, value: u8) !void {
+    while (true) {
+        const n = c.write(fd, &value, 1);
+        if (n == 1) return;
+        if (n < 0 and errnoPtr().* == c.EINTR) continue;
+        return error.TestUnexpectedResult;
+    }
+}
+
+fn testReadByte(fd: c_int) !u8 {
+    var value: u8 = 0;
+    while (true) {
+        const n = c.read(fd, &value, 1);
+        if (n == 1) return value;
+        if (n < 0 and errnoPtr().* == c.EINTR) continue;
+        return error.TestUnexpectedResult;
+    }
+}
+
+fn testWaitSuccess(pid: c.pid_t) !void {
+    var status: c_int = 0;
+    while (c.waitpid(pid, &status, 0) == -1) {
+        if (errnoPtr().* != c.EINTR) return error.TestUnexpectedResult;
+    }
+    try std.testing.expect(c.WIFEXITED(status));
+    try std.testing.expectEqual(@as(c_int, 0), c.WEXITSTATUS(status));
+}
+
+const TestLockDir = struct {
+    path: [:0]u8,
+
+    fn init(allocator: std.mem.Allocator) !TestLockDir {
+        const template = try allocator.dupeZ(u8, "/tmp/elev-auth-test-XXXXXX");
+        errdefer allocator.free(template);
+        if (c.mkdtemp(template.ptr) == null) return error.TestUnexpectedResult;
+        return .{ .path = template };
+    }
+
+    fn lockPath(self: *const TestLockDir, name: []const u8, out: *[c.PATH_MAX]u8) ![:0]const u8 {
+        return std.fmt.bufPrintZ(out, "{s}/{s}", .{ self.path, name });
+    }
+
+    fn deinit(self: *TestLockDir, allocator: std.mem.Allocator) void {
+        var dir = std.Io.Dir.openDirAbsolute(std.testing.io, self.path, .{ .iterate = true }) catch {
+            allocator.free(self.path);
+            return;
+        };
+        var it = dir.iterateAssumeFirstIteration();
+        var path_buf: [c.PATH_MAX]u8 = undefined;
+        while (it.next(std.testing.io) catch null) |entry| {
+            const path = std.fmt.bufPrintZ(&path_buf, "{s}/{s}", .{ self.path, entry.name }) catch continue;
+            _ = c.unlink(path.ptr);
+        }
+        dir.close(std.testing.io);
+        _ = c.rmdir(self.path.ptr);
+        allocator.free(self.path);
+    }
+};
+
+test "same authentication key excludes a concurrent process" {
+    var temp = try TestLockDir.init(std.testing.allocator);
+    defer temp.deinit(std.testing.allocator);
+    var path_buf: [c.PATH_MAX]u8 = undefined;
+    const path = try temp.lockPath("same", &path_buf);
+    var start: [2]c_int = undefined;
+    var result: [2]c_int = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), c.pipe(&start));
+    defer {
+        _ = c.close(start[0]);
+        _ = c.close(start[1]);
+    }
+    try std.testing.expectEqual(@as(c_int, 0), c.pipe(&result));
+    defer {
+        _ = c.close(result[0]);
+        _ = c.close(result[1]);
+    }
+
+    const pid = c.fork();
+    if (pid == -1) return error.TestUnexpectedResult;
+    if (pid == 0) {
+        _ = c.close(start[1]);
+        _ = c.close(result[0]);
+        _ = testReadByte(start[0]) catch c._exit(2);
+        var contender = AuthLock.open(path.ptr, c.getuid()) catch c._exit(3);
+        defer contender.deinit();
+        const acquired = contender.tryAcquire() catch c._exit(4);
+        testWriteByte(result[1], if (acquired) 1 else 0) catch c._exit(5);
+        c._exit(0);
+    }
+    var owner = try AuthLock.open(path.ptr, c.getuid());
+    defer owner.deinit();
+    try owner.acquire();
+    try testWriteByte(start[1], 1);
+    try std.testing.expectEqual(@as(u8, 0), try testReadByte(result[0]));
+    try testWaitSuccess(pid);
+}
+
+test "different authentication keys do not block each other" {
+    var temp = try TestLockDir.init(std.testing.allocator);
+    defer temp.deinit(std.testing.allocator);
+    var path_a_buf: [c.PATH_MAX]u8 = undefined;
+    var path_b_buf: [c.PATH_MAX]u8 = undefined;
+    const path_a = try temp.lockPath("tty-a", &path_a_buf);
+    const path_b = try temp.lockPath("tty-b", &path_b_buf);
+    var owner = try AuthLock.open(path_a.ptr, c.getuid());
+    defer owner.deinit();
+    try owner.acquire();
+    var other = try AuthLock.open(path_b.ptr, c.getuid());
+    defer other.deinit();
+    try std.testing.expect(try other.tryAcquire());
+}
+
+const TestAuthFlow = struct {
+    marker: [*:0]const u8,
+    result_fd: c_int,
+    fail: bool = false,
+
+    fn persistValid(self: *TestAuthFlow) bool {
+        return c.access(self.marker, c.F_OK) == 0;
+    }
+
+    fn finish(self: *TestAuthFlow, skip: bool) Error!void {
+        if (self.fail) return error.AuthenticationFailed;
+        testWriteByte(self.result_fd, if (skip) 1 else 0) catch return error.AuthenticationFailed;
+    }
+};
+
+test "waiting authentication rechecks persistence after acquiring lock" {
+    var temp = try TestLockDir.init(std.testing.allocator);
+    defer temp.deinit(std.testing.allocator);
+    var lock_buf: [c.PATH_MAX]u8 = undefined;
+    var marker_buf: [c.PATH_MAX]u8 = undefined;
+    const lock_path = try temp.lockPath("shared", &lock_buf);
+    const marker_path = try temp.lockPath("persist", &marker_buf);
+    var start: [2]c_int = undefined;
+    var result: [2]c_int = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), c.pipe(&start));
+    defer {
+        _ = c.close(start[0]);
+        _ = c.close(start[1]);
+    }
+    try std.testing.expectEqual(@as(c_int, 0), c.pipe(&result));
+    defer {
+        _ = c.close(result[0]);
+        _ = c.close(result[1]);
+    }
+
+    const pid = c.fork();
+    if (pid == -1) return error.TestUnexpectedResult;
+    if (pid == 0) {
+        _ = c.close(start[1]);
+        _ = c.close(result[0]);
+        _ = testReadByte(start[0]) catch c._exit(2);
+        var flow = TestAuthFlow{ .marker = marker_path.ptr, .result_fd = result[1] };
+        coordinateAuthentication(lock_path.ptr, c.getuid(), &flow) catch c._exit(3);
+        c._exit(0);
+    }
+    var owner = try AuthLock.open(lock_path.ptr, c.getuid());
+    try owner.acquire();
+    try testWriteByte(start[1], 1);
+    const marker_fd = c.open(marker_path.ptr, c.O_WRONLY | c.O_CREAT | c.O_EXCL | c.O_CLOEXEC, @as(c.mode_t, 0o600));
+    try std.testing.expect(marker_fd != -1);
+    _ = c.close(marker_fd);
+    owner.deinit();
+    try std.testing.expectEqual(@as(u8, 1), try testReadByte(result[0]));
+    try testWaitSuccess(pid);
+}
+
+test "authentication lock is released on error path" {
+    var temp = try TestLockDir.init(std.testing.allocator);
+    defer temp.deinit(std.testing.allocator);
+    var lock_buf: [c.PATH_MAX]u8 = undefined;
+    var marker_buf: [c.PATH_MAX]u8 = undefined;
+    const lock_path = try temp.lockPath("error", &lock_buf);
+    const marker_path = try temp.lockPath("absent", &marker_buf);
+    var flow = TestAuthFlow{ .marker = marker_path.ptr, .result_fd = -1, .fail = true };
+    try std.testing.expectError(error.AuthenticationFailed, coordinateAuthentication(lock_path.ptr, c.getuid(), &flow));
+    var next = try AuthLock.open(lock_path.ptr, c.getuid());
+    defer next.deinit();
+    try std.testing.expect(try next.tryAcquire());
 }
