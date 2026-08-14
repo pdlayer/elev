@@ -8,7 +8,6 @@ const util = @import("util.zig");
 const c = @cImport({
     @cInclude("getopt.h");
     @cInclude("pwd.h");
-    @cInclude("syslog.h");
     @cInclude("unistd.h");
 });
 
@@ -32,7 +31,26 @@ const CliError = error{
     OutOfMemory,
 };
 
+/// A setuid program must never inherit a closed standard descriptor: the next
+/// file it opens would silently become stdin, stdout or stderr, and diagnostics
+/// or a PAM prompt would be written into that file. Fill any gap with /dev/null
+/// before anything else can open a descriptor.
+fn ensureStdFds() bool {
+    for ([_]std.posix.fd_t{ 0, 1, 2 }) |fd| {
+        if (std.c.fcntl(fd, std.posix.F.GETFD) != -1) continue;
+        const flags: std.posix.O = if (fd == 0) .{ .ACCMODE = .RDONLY } else .{ .ACCMODE = .WRONLY };
+        const opened = std.posix.openat(std.posix.AT.FDCWD, "/dev/null", flags, 0) catch return false;
+        if (opened != fd) {
+            _ = c.close(opened);
+            return false;
+        }
+    }
+    return true;
+}
+
 pub fn main(init: std.process.Init) !void {
+    if (!ensureStdFds()) std.process.exit(1);
+    common.audit.open();
     const allocator = std.heap.c_allocator;
     _ = init.minimal.environ;
     var args_it = std.process.Args.Iterator.init(init.minimal.args);
@@ -67,7 +85,16 @@ pub fn main(init: std.process.Init) !void {
         try writeAll(init.io, std.Io.File.stderr(), "elev: getpwuid\n");
         std.process.exit(1);
     };
-    const current_user = std.mem.span(current.*.pw_name);
+    // getpwuid and getpwnam share one static result buffer, so the caller's name
+    // has to be copied before the target user, the groups, or the policy file can
+    // trigger another lookup and overwrite it.
+    const current_user = allocator.dupe(u8, std.mem.span(current.*.pw_name)) catch {
+        try writeAll(init.io, std.Io.File.stderr(), "elev: calloc\n");
+        std.process.exit(1);
+    };
+    defer allocator.free(current_user);
+    var tty_buf: [common.max_path]u8 = undefined;
+    const tty = common.audit.ttyName(&tty_buf);
     if (options.reset_timestamp) pam.resetPersistence(init.io, allocator, current_user) catch std.process.exit(1);
     if (options.reset_all_timestamps) pam.resetAllPersistence(init.io, allocator, current_user) catch std.process.exit(1);
     if ((options.reset_timestamp or options.reset_all_timestamps) and options.command.len == 0) return;
@@ -96,12 +123,26 @@ pub fn main(init: std.process.Init) !void {
     defer rules.deinit(allocator);
 
     const match = config.findMatchingRule(&rules, context) orelse {
-        c.syslog(c.LOG_WARNING, "denied: %s as %s: %s", current.*.pw_name, context.target_name.ptr, context.command[0].ptr);
+        common.audit.record(.{
+            .kind = "denied",
+            .user = context.user,
+            .target = context.target_name,
+            .tty = tty,
+            .command = context.command,
+            .detail = "no matching rule",
+        });
         try writeAll(init.io, std.Io.File.stderr(), "elev: access denied\n");
         std.process.exit(1);
     };
     if (match.rule_type == .deny) {
-        c.syslog(c.LOG_WARNING, "denied: %s as %s: %s", current.*.pw_name, context.target_name.ptr, context.command[0].ptr);
+        common.audit.record(.{
+            .kind = "denied",
+            .user = context.user,
+            .target = context.target_name,
+            .tty = tty,
+            .command = context.command,
+            .detail = "deny rule",
+        });
         try writeAll(init.io, std.Io.File.stderr(), "elev: access denied\n");
         std.process.exit(1);
     }
@@ -115,10 +156,22 @@ pub fn main(init: std.process.Init) !void {
     const scope = pam.buildCacheScope(scope_data, &scope_buffer);
     var session = pam.authenticate(init.io, allocator, context.user, scope, scope_data, match.nopass, match.persist) catch |err| {
         if (err == error.AuthenticationCoordinationFailed) {
-            c.syslog(c.LOG_WARNING, "auth coordination failed: %s as %s", current.*.pw_name, context.target_name.ptr);
+            common.audit.record(.{
+                .kind = "auth coordination failed",
+                .user = context.user,
+                .target = context.target_name,
+                .tty = tty,
+                .command = context.command,
+            });
             try writeAll(init.io, std.Io.File.stderr(), "elev: authentication coordination failed\n");
         } else {
-            c.syslog(c.LOG_WARNING, "auth failed: %s as %s", current.*.pw_name, context.target_name.ptr);
+            common.audit.record(.{
+                .kind = "auth failed",
+                .user = context.user,
+                .target = context.target_name,
+                .tty = tty,
+                .command = context.command,
+            });
             try writeAll(init.io, std.Io.File.stderr(), "elev: auth failed\n");
         }
         std.process.exit(1);
@@ -243,7 +296,9 @@ test "native CLI accepts reset without a command" {
 }
 
 test "import module tests" {
+    _ = common;
     _ = config;
+    _ = execution;
     _ = pam;
     _ = util;
 }

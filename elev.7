@@ -25,6 +25,30 @@ target command.
 Authentication persistence is limited to real TTY sessions, stored in a
 root-owned runtime directory, and scoped to the target user, matched rule, and
 command line. Bare \fBpersist\fR rules default to 5 minutes.
+.IP \(bu 3
+The command elev was asked to run is resolved to a single absolute path before
+policy is consulted, and that same path is what gets executed. There is no
+second \fBPATH\fR lookup and no second name resolution after the decision.
+.IP \(bu 3
+Descriptors 0, 1 and 2 are guaranteed to be open before elev opens anything
+else, so a caller cannot arrange for a privileged file to become elev's standard
+error. Descriptors the caller left open above 2 are closed in the child before
+the command starts.
+.IP \(bu 3
+The runtime directory is opened once and validated through that descriptor;
+timestamp and lock files are reached only relative to it, never by re-resolving a
+pathname.
+.IP \(bu 3
+Audit records are written to the \fBauthpriv\fR facility under elev's own
+identity, and contain the invoking user, the target, the terminal, and the full
+argument vector with non-printable bytes escaped. A caller cannot forge the
+program name in the log by choosing \fBargv[0]\fR, nor inject extra log lines
+through a command argument.
+.IP \(bu 3
+A terminating or stopping signal never leaves the terminal in the state elev put
+it in: the signal is recorded, echo and the saved line discipline are restored,
+and only then does the signal take effect. Signals that arrive while the command
+runs are forwarded to it.
 .SH NON-GOALS
 .IP \(bu 3
 \fBelev\fR does not try to sandbox the program you allowed.
@@ -32,11 +56,44 @@ command line. Bare \fBpersist\fR rules default to 5 minutes.
 \fBelev\fR does not make shells, interpreters, editors, pagers, package managers,
 or other complex programs "safe" once you permit them.
 .IP \(bu 3
-\fBdenycmd\fR is not meant to stop deliberate shell tricks or alternate execution
-paths. It is a convenience guardrail for policy authors.
+\fBdenycmd\fR and \fBdeny\fR rules are not meant to stop deliberate shell tricks.
+They do recognize the same file under another name, but a user who may run an
+interpreter can always reach the same effect by other means. They are a
+convenience guardrail for policy authors, not a boundary.
 .SH POLICY GUIDANCE
 .IP \(bu 3
 Prefer exact command paths in \fBcmd\fR rules.
+.IP \(bu 3
+Prefer literal arguments, then narrow glob patterns, and use restricted regular
+expressions only when a glob cannot express the required argument.  Every
+pattern matches one complete argument, but an overly broad pattern still grants
+all matching inputs to the privileged command.
+.IP \(bu 3
+A trailing \fB...\fR grants every remaining argument. For \fBsystemctl\fR or a
+purpose-built script that is usually what you want; for anything that accepts a
+file, a shell fragment, or another command to run, it is equivalent to granting
+that program outright. Constrain the leading arguments as tightly as you can
+before reaching for it.
+.IP \(bu 3
+\fBsafeowner\fR is the cheap version of \fBdigest\fR: it does not pin the
+contents, so it does not detect a legitimate root-owned update, but it does
+refuse a command that its own group or anyone else could rewrite, and it needs no
+maintenance after package upgrades. Use it on anything under
+\fI/usr/local\fR or an operator-managed directory.
+.IP \(bu 3
+Set \fBumask=\fR on rules whose command creates files that other users must not
+be able to modify. Without it the caller's mask is honoured, tightened to at
+least \fB022\fR.
+.IP \(bu 3
+A \fBdigest\fR rule verifies the bytes of an opened executable and on Linux
+executes that same descriptor, avoiding a hash-then-reopen race.  The file must
+also be root-owned and unwritable by group or others, so that its contents cannot
+be rewritten in place between the two steps.  It detects
+replacement after policy review; it does not protect against an attacker who can
+modify the root-owned policy or the running elev process.  Package upgrades
+require updating the configured digest.  elev never falls back to pathname
+execution when descriptor execution fails.  Shebang scripts are rejected from
+digest rules; use a compiled executable when this guarantee is required.
 .IP \(bu 3
 Prefer small allowlists over broad user or group grants.
 .IP \(bu 3
@@ -45,17 +102,21 @@ Treat \fBnopass\fR as a strong trust decision.
 Use \fBnolog\fR only when successful command audit entries are intentionally unwanted. It does not suppress denials, authentication failures, TTY requirements, execution failures, or other security events.
 .IP \(bu 3
 Use \fBkeepenv\fR sparingly; only \fBTERM\fR, \fBLANG\fR, \fBLANGUAGE\fR, and
-\fBLC_\fR locale variables can be preserved.
+\fBLC_\fR locale variables can be preserved, and their values must be printable
+ASCII without \fB/\fR or \fB%\fR.
 .IP \(bu 3
 Treat \fBsetenv\fR as a privileged final overlay.  It can override the secure
-\fBPATH\fR and target identity defaults, so use literal values or narrowly
-chosen caller variables.  elev still rejects loader and language/runtime
-injection targets such as \fBLD_*\fR, \fBDYLD_*\fR, \fBPYTHON*\fR, and
-\fBRUBY*\fR.  A referenced source is read from the unchanged caller
-environment, never from an earlier \fBsetenv\fR result.
+\fBPATH\fR and target identity defaults, but only with literal values: copying
+the caller's \fBPATH\fR, \fBHOME\fR, \fBSHELL\fR, or editor and pager variables
+into the privileged environment is rejected outright.  elev also rejects loader
+and language/runtime injection targets such as \fBLD_*\fR, \fBDYLD_*\fR,
+\fBPYTHON*\fR, \fBRUBY*\fR, \fBSHELLOPTS\fR, \fBPS4\fR, and \fBOPENSSL_CONF\fR.
+A referenced source is read from the unchanged caller environment, never from an
+earlier \fBsetenv\fR result.
 .IP \(bu 3
-Prefer exact command paths in rules. Bare command names at invocation time are
-resolved only through \fBelev\fR's fixed secure \fBPATH\fR.
+Prefer exact command paths in rules. A bare command name at invocation time is
+resolved through \fBelev\fR's fixed secure \fBPATH\fR before the policy decision,
+so a \fBcmd\fR rule matches it, and the resolved path is the one executed.
 .IP \(bu 3
 Do not grant shells or interpreters unless you intend to grant their full power.
 .SH OPERATIONS

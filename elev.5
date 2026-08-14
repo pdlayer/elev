@@ -21,7 +21,7 @@ than ignoring malformed rules.
 
 The general format of a rule is:
 .IP
-[\fBpermit\fR|\fBdeny\fR] [\fIoptions\fR] \fIuser\fR \fBas\fR \fItarget\fR [\fBcmd\fR \fIcommand\fR [\fIargs\fR]]
+[\fBpermit\fR|\fBdeny\fR] [\fIoptions\fR] \fIuser\fR \fBas\fR \fItarget\fR [\fBcmd\fR \fIcommand\fR [\fIargs\fR] [\fBdigest sha256:\fR\fIhex\fR]]
 .PP
 
 .SS Rule Types
@@ -41,6 +41,25 @@ Do not prompt the user for a password. Authentication is automatically considere
 \fBnolog\fR
 Suppress the syslog entry for successful command execution. Denials, authentication failures, TTY requirements, execution failures, and other security or failure events are still logged.
 .TP
+\fBsafeowner\fR
+Refuse to run the command unless it is a regular file owned by \fBroot\fR, not
+writable by group or others, and located in a directory that is itself owned by
+\fBroot\fR and not writable by group or others.  This catches the common
+misconfiguration of permitting a binary that its own group can rewrite, without
+the maintenance burden of a \fBdigest\fR.  On Linux, and when the command is not
+a shebang script, elev executes the very descriptor it verified, so the file
+cannot be substituted afterwards; a script is verified and then executed by
+pathname.  The check does not extend to every parent directory of the command, so
+a policy that points into a directory tree an unprivileged user controls is still
+a policy mistake.
+.TP
+\fBumask=\fR\fImask\fR
+File-creation mask for the command, written in octal (for example
+\fBumask=027\fR).  The value is used exactly as given, in both directions.
+Without this option the caller's own mask is preserved but forced to at least
+\fB022\fR, so that a caller cannot make a privileged command create group- or
+world-writable files by relaxing their mask first.
+.TP
 \fBpersist\fR[\fB=\fR\fIduration\fR]
 Enable authentication caching. After a successful login, the user won't be prompted for a password for the specified \fIduration\fR.
 Units: \fBm\fR (minutes), \fBh\fR (hours), \fBd\fR (days). Example: \fBpersist=15m\fR.
@@ -58,6 +77,13 @@ override it at build time.
 \fBkeepenv {\fR\fIVARS\fR\fB}\fR
 Allows preserving specific environment variables from the user's session. \fIVARS\fR is a comma-separated list.
 Only a small safe set is accepted: \fBTERM\fR, \fBLANG\fR, \fBLANGUAGE\fR, and variables whose names start with \fBLC_\fR. Any other name is rejected as a configuration error.
+Names longer than 128 bytes are rejected as well.
+Preserved values are filtered too: they must be printable ASCII of at most 1024
+bytes and may not contain \fB/\fR or \fB%\fR.  These variables select locale and
+terminfo data in the privileged child, which is no longer an AT_SECURE process
+once the target identity has been assumed, so a value that could name a file is
+dropped as if the variable were unset.  The same filter applies to variables
+exported by PAM modules.
 .TP
 \fBsetenv {\fR [\fIVAR\fR ...] [\fIVAR=value\fR ...] \fB}\fR
 Apply a final rule-controlled environment overlay after the default, PAM, and
@@ -70,13 +96,25 @@ is removed.  The dollar-sign form is recognized only when \fB$\fR is the first
 character of the value; for example, \fBX=x$Y\fR is literal.  At most one
 \fBsetenv\fR block is allowed per rule.
 .PP
-Target and referenced source names must be valid environment variable names.
+Target and referenced source names must be valid environment variable names of
+at most 128 bytes.
 \fBsetenv\fR may deliberately override defaults such as \fBPATH\fR,
-\fBHOME\fR, \fBUSER\fR, \fBLOGNAME\fR, and \fBSHELL\fR.  Dangerous loader
-and language/runtime injection variables remain an elev security boundary and
-are rejected as setenv targets (including the \fBLD_\fR, \fBDYLD_\fR,
-\fBPYTHON\fR, and \fBRUBY\fR families).  Source variables may have any valid
-name because their values are copied only into an allowed target.
+\fBHOME\fR, \fBUSER\fR, \fBLOGNAME\fR, and \fBSHELL\fR, but only with a literal
+value.  Copying the caller's value into one of them is rejected as a
+configuration error, because those variables decide which files and helper
+programs the privileged command reaches; the affected targets are \fBPATH\fR,
+\fBHOME\fR, \fBSHELL\fR, \fBUSER\fR, \fBLOGNAME\fR, \fBEDITOR\fR, \fBVISUAL\fR,
+\fBPAGER\fR, \fBMANPAGER\fR, \fBMANPATH\fR, and \fBPKG_CONFIG_PATH\fR.
+Dangerous loader and language/runtime injection variables remain an elev security
+boundary and are rejected as setenv targets in any form, including the
+\fBLD_\fR, \fBDYLD_\fR, \fBPYTHON\fR, \fBRUBY\fR, \fBPERL5\fR, \fBLUA_\fR,
+\fBJAVA_\fR, \fBKRB5_\fR, \fBGEM_\fR, and \fBGIT_CONFIG\fR families as well as
+\fBIFS\fR, \fBENV\fR, \fBBASH_ENV\fR, \fBSHELLOPTS\fR, \fBPS4\fR,
+\fBBASH_XTRACEFD\fR, \fBPROMPT_COMMAND\fR, \fBHISTFILE\fR, \fBOPENSSL_CONF\fR,
+\fBGTK_MODULES\fR, \fBQT_PLUGIN_PATH\fR, \fBNODE_PATH\fR, \fBCLASSPATH\fR,
+\fBTZ\fR, and \fBTERMCAP\fR.  Source variables may have any valid name because
+their values are copied only into an allowed target, but a copied value must be a
+single printable line of at most 4096 bytes or the target is left unset.
 
 .SS Matchers
 .TP
@@ -88,13 +126,61 @@ Specifies the user as whom the command will be run. Use \fB*\fR to allow running
 .TP
 \fBcmd\fR \fIcommand\fR [\fIargs\fR]
 Restrict the rule to a specific absolute path of a command.
-If \fIargs\fR are provided, \fBelev\fR performs strict argument matching. You can specify multiple allowed values for an argument using commas (e.g., \fBcmd /bin/ls /tmp,/home\fR).
-The policy path remains absolute even when the user invokes a command by bare
-name; bare command names are resolved only through \fBelev\fR's fixed secure
-\fBPATH\fR.
+If \fIargs\fR are provided, their count must match exactly and each matcher is
+applied to one complete argument.  An argument with no pattern metacharacters is
+literal.  Comma-separated literal alternatives remain supported, for example
+\fBcmd /bin/ls /tmp,/home\fR.  Arguments using \fB*\fR, \fB?\fR, or bracket
+classes are glob patterns; for example, \fBapp-*.service\fR.  A pattern using a
+regular-expression-only quantifier such as \fB+\fR is a restricted regular
+expression; for example, \fB[0-9]+\fR.  The supported regular-expression atoms
+are literals, dot, bracket classes, escaped literals, and the \fB*\fR, \fB+\fR,
+and \fB?\fR quantifiers.  Grouping, alternation, backreferences, lookaround, and
+substring matching are not supported.  Invalid patterns reject the config.
+.PP
+A final \fB...\fR matcher accepts any number of further arguments, including
+none, so that only the leading arguments are constrained:
+\fBcmd /usr/bin/systemctl restart ...\fR permits restarting any unit.  It must be
+the last matcher, may appear only once, and a rule that needs a literal
+\fB...\fR argument writes it as \fB\\...\fR.  Weigh it carefully: for programs
+that take file, shell, or command arguments, "any further arguments" is
+equivalent to granting the program's full power.
+.PP
+A backslash quotes the next character before automatic classification.  Thus
+\fBfile\\*name\fR matches the literal argument \fBfile*name\fR, and
+\fBa\\,b\fR matches the single literal argument \fBa,b\fR rather than two
+alternatives.  Unescaped commas select alternatives only when the argument has
+no unescaped pattern metacharacters; in glob or regular-expression arguments a
+comma is an ordinary character.  A trailing backslash is invalid.
+.PP
+Before policy is consulted, elev resolves the command it was asked to run into
+one absolute path: a bare name is looked up in elev's own fixed secure
+\fBPATH\fR, a relative path is completed with the current directory, and
+\fB//\fR, \fB/./\fR and \fB/../\fR are folded out textually.  Symbolic links are
+not resolved, so a policy that names a symlinked path keeps working.  That single
+resolved path is what a \fBcmd\fR matcher is compared against, what is recorded
+in the audit entry, and what is executed; elev never performs a second
+\fBPATH\fR lookup at exec time.  A \fBcmd\fR rule therefore also matches when the
+user typed a bare name, and a rule can no longer be evaded by spelling the same
+path differently.
+.TP
+\fBdigest sha256:\fR\fIhex\fR
+Bind a \fBcmd\fR rule to the SHA-256 digest of its executable.  The digest is 64
+hexadecimal characters and must be the final clause on the rule.  elev opens the
+command without following its final symbolic link, hashes that open regular
+file, and on Linux executes the same file descriptor with \fBexecveat\fR(2).
+Digest rules are therefore currently available only on Linux.  The file must be
+owned by \fBroot\fR and not writable by group or others: otherwise its bytes
+could be replaced between the digest and the execution, which the descriptor
+alone cannot prevent.  Script files beginning with a shebang are rejected:
+descriptor execution of scripts is not portable and can conflict with
+close-on-exec handling.  elev never falls back to re-opening the pathname.
 .TP
 \fBdenycmd\fR \fIcommand\fR
-An alternative way to explicitly block a specific command path.
+An alternative way to explicitly block a specific command path.  The path must be
+absolute.  A denial matches both the resolved path and, when the file exists, any
+other name for the same file, so a symbolic link or an alternate spelling does
+not slip past it.  A permission is never widened this way: it still requires the
+exact configured path.
 This is a policy convenience, not a sandbox or shell escape barrier.
 
 .SH EXAMPLES
@@ -107,6 +193,22 @@ Allow \fBuser1\fR to run as any user, caching their password for 1 hour.
 .TP
 \fBpermit nopass user2 as root cmd /usr/bin/apt update\fR
 Allow \fBuser2\fR to run only \fBapt update\fR as root without a password.
+.TP
+\fBpermit user1 as root cmd /usr/bin/systemctl restart app-*.service\fR
+Allow \fBuser1\fR to restart only service names matched by the complete glob.
+.TP
+\fBpermit user1 as root cmd /bin/kill -9 [0-9]+\fR
+Allow \fBuser1\fR to send signal 9 only to a decimal PID argument.
+.TP
+\fBpermit user1 as root cmd /usr/bin/systemctl restart ...\fR
+Allow \fBuser1\fR to restart any unit, with any further arguments.
+.TP
+\fBpermit safeowner umask=027 :ops as root cmd /usr/local/bin/deploy ...\fR
+Allow the \fBops\fR group to run a local deployment script only while it and its
+directory stay root-owned, and give its output a restrictive file mode.
+.TP
+\fBpermit user1 as root cmd /usr/local/bin/maintenance digest sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\fR
+Allow only the exact opened executable whose SHA-256 is configured.
 .TP
 \fBpermit nopass nolog :wheel as root cmd /usr/bin/id\fR
 Allow members of \fBwheel\fR to run \fBid\fR without authentication or a successful-execution syslog entry; failures remain logged.

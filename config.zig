@@ -1,6 +1,7 @@
 const std = @import("std");
 const common = @import("common.zig");
 const util = @import("util.zig");
+const pattern = @import("pattern.zig");
 
 const c = @cImport({
     @cDefine("_FORTIFY_SOURCE", "0");
@@ -30,11 +31,22 @@ pub const ParseError = error{
     UnterminatedKeepenv,
     UnterminatedSetenv,
     InvalidDuration,
+    InvalidUmask,
+    TrailingNotLast,
+    DuplicateTrailing,
     InvalidKeepenv,
     InvalidSetenv,
     UnsafeKeepenv,
     UnsafeSetenv,
+    EnvNameTooLong,
+    CallerValueForbidden,
     DuplicateSetenv,
+    InvalidPattern,
+    MissingDigest,
+    InvalidDigest,
+    UnsupportedDigestAlgorithm,
+    DuplicateDigest,
+    DigestWithoutCommand,
     TooManyArguments,
     TooManyKeepenv,
     TooManySetenv,
@@ -103,6 +115,17 @@ pub fn parseDuration(value: []const u8) ParseError!i64 {
     return std.math.mul(i64, number, multiplier) catch error.InvalidDuration;
 }
 
+/// Octal file-creation mask, as written in the policy file. Only octal digits are
+/// accepted so that a decimal-looking value cannot mean something else than it
+/// reads.
+pub fn parseUmask(value: []const u8) ParseError!u16 {
+    if (value.len == 0 or value.len > 4) return error.InvalidUmask;
+    for (value) |ch| if (ch < '0' or ch > '7') return error.InvalidUmask;
+    const parsed = std.fmt.parseInt(u16, value, 8) catch return error.InvalidUmask;
+    if (parsed > 0o777) return error.InvalidUmask;
+    return parsed;
+}
+
 fn canonicalizeUser(allocator: std.mem.Allocator, token: []const u8, diag: ?*Diagnostic) ParseError![]u8 {
     if (std.mem.eql(u8, token, "*")) return allocator.dupe(u8, token);
     const token_z = try allocator.dupeZ(u8, token);
@@ -139,6 +162,8 @@ fn parseRuleLineDiagnostic(allocator: std.mem.Allocator, line: []const u8, diag:
     var persist: c_long = 0;
     var nopass = false;
     var nolog = false;
+    var safeowner = false;
+    var umask_value: ?u16 = null;
     var keepenv: [common.max_env_keep]?[]u8 = [_]?[]u8{null} ** common.max_env_keep;
     var keepenv_count: usize = 0;
     var setenv: [common.max_setenv]?common.Setenv = [_]?common.Setenv{null} ** common.max_setenv;
@@ -164,6 +189,10 @@ fn parseRuleLineDiagnostic(allocator: std.mem.Allocator, line: []const u8, diag:
             nopass = true;
         } else if (std.mem.eql(u8, token, "nolog")) {
             nolog = true;
+        } else if (std.mem.eql(u8, token, "safeowner")) {
+            safeowner = true;
+        } else if (std.mem.startsWith(u8, token, "umask=")) {
+            umask_value = parseUmask(token[6..]) catch return fail(diag, error.InvalidUmask, token[6..]);
         } else if (std.mem.eql(u8, token, "keepenv")) {
             const list = (tokens.next() catch return fail(diag, error.UnterminatedKeepenv, null)) orelse
                 return fail(diag, error.InvalidKeepenv, null);
@@ -172,6 +201,7 @@ fn parseRuleLineDiagnostic(allocator: std.mem.Allocator, line: []const u8, diag:
             var names = std.mem.tokenizeAny(u8, list[1 .. list.len - 1], ", ");
             while (names.next()) |name| {
                 if (keepenv_count == common.max_env_keep) return fail(diag, error.TooManyKeepenv, null);
+                if (name.len > util.max_env_name_len) return fail(diag, error.EnvNameTooLong, name);
                 if (!util.validEnvName(name)) return fail(diag, error.InvalidKeepenv, name);
                 if (!util.isSafeKeepenvName(name)) return fail(diag, error.UnsafeKeepenv, name);
                 keepenv[keepenv_count] = try allocator.dupe(u8, name);
@@ -187,6 +217,7 @@ fn parseRuleLineDiagnostic(allocator: std.mem.Allocator, line: []const u8, diag:
             var entries = std.mem.tokenizeAny(u8, list[1 .. list.len - 1], ", ");
             while (entries.next()) |entry| {
                 if (setenv_count == common.max_setenv) return fail(diag, error.TooManySetenv, null);
+                if (entry.len == 0) continue;
                 var action: common.SetenvAction = .copy;
                 var name = entry;
                 var value: ?[]const u8 = null;
@@ -198,10 +229,14 @@ fn parseRuleLineDiagnostic(allocator: std.mem.Allocator, line: []const u8, diag:
                     value = entry[eq + 1 ..];
                     action = if (value.?.len != 0 and value.?[0] == '$') .copy_from else .literal;
                 }
+                if (name.len > util.max_env_name_len) return fail(diag, error.EnvNameTooLong, name);
                 if (!util.validEnvName(name)) return fail(diag, error.InvalidSetenv, name);
                 if (util.isForbiddenEnvName(name)) return fail(diag, error.UnsafeSetenv, name);
+                if ((action == .copy or action == .copy_from) and util.isCallerValueForbiddenName(name))
+                    return fail(diag, error.CallerValueForbidden, name);
                 if (action == .copy_from) {
                     const source = value.?[1..];
+                    if (source.len > util.max_env_name_len) return fail(diag, error.EnvNameTooLong, source);
                     if (!util.validEnvName(source)) return fail(diag, error.InvalidSetenv, source);
                     value = source;
                 }
@@ -217,6 +252,7 @@ fn parseRuleLineDiagnostic(allocator: std.mem.Allocator, line: []const u8, diag:
         }
     }
     const raw_subject = subject orelse return fail(diag, error.MissingSubject, null);
+    if (raw_subject.len == 0) return fail(diag, error.MissingSubject, null);
     const is_group = raw_subject[0] == ':';
     const subject_name = if (is_group) raw_subject[1..] else raw_subject;
     if (subject_name.len == 0) return fail(diag, error.EmptyGroupName, null);
@@ -233,6 +269,8 @@ fn parseRuleLineDiagnostic(allocator: std.mem.Allocator, line: []const u8, diag:
         .who = try allocator.dupe(u8, subject_name),
         .is_group = is_group,
         .as_user = canonical_target,
+        .safeowner = safeowner,
+        .umask = umask_value,
         .nopass = nopass,
         .nolog = nolog,
         .persist = persist,
@@ -248,19 +286,43 @@ fn parseRuleLineDiagnostic(allocator: std.mem.Allocator, line: []const u8, diag:
         if (std.mem.eql(u8, token, "cmd")) {
             const cmd = (tokens.next() catch return fail(diag, error.MissingCommand, null)) orelse
                 return fail(diag, error.MissingCommand, null);
-            if (cmd[0] != '/') return fail(diag, error.AbsolutePathRequired, cmd);
+            if (cmd.len == 0 or cmd[0] != '/') return fail(diag, error.AbsolutePathRequired, cmd);
             rule.cmd = try allocator.dupe(u8, cmd);
             while (tokens.next() catch return fail(diag, error.UnterminatedToken, null)) |arg| {
                 if (std.mem.eql(u8, arg, "denycmd")) return fail(diag, error.UnexpectedToken, arg);
+                if (std.mem.eql(u8, arg, "digest")) {
+                    if (rule.digest != null) return fail(diag, error.DuplicateDigest, null);
+                    const value = (tokens.next() catch return fail(diag, error.MissingDigest, null)) orelse
+                        return fail(diag, error.MissingDigest, null);
+                    rule.digest = parseDigest(value) catch |err| return fail(diag, err, value);
+                    if ((tokens.next() catch return fail(diag, error.UnterminatedToken, null)) != null)
+                        return fail(diag, error.UnexpectedToken, value);
+                    return rule;
+                }
                 if (rule.argc == common.max_argc) return fail(diag, error.TooManyArguments, null);
+                // "..." accepts any further arguments. It must be the last
+                // matcher; a literal "..." argument is written "\...".
+                if (std.mem.eql(u8, arg, "...")) {
+                    if (rule.trailing) return fail(diag, error.DuplicateTrailing, null);
+                    rule.trailing = true;
+                    continue;
+                }
+                if (rule.trailing) return fail(diag, error.TrailingNotLast, arg);
+                const kind = pattern.classify(arg);
+                pattern.validate(arg, kind) catch return fail(diag, error.InvalidPattern, arg);
                 rule.args[rule.argc] = try allocator.dupe(u8, arg);
                 rule.argc += 1;
             }
             return rule;
+        } else if (std.mem.eql(u8, token, "digest")) {
+            return fail(diag, error.DigestWithoutCommand, null);
         } else if (std.mem.eql(u8, token, "denycmd")) {
             if (rule.deny_cmd != null) return fail(diag, error.DuplicateDenyCommand, null);
             const denied = (tokens.next() catch return fail(diag, error.MissingDenyCommand, null)) orelse
                 return fail(diag, error.MissingDenyCommand, null);
+            // A relative denycmd could never match: elev resolves the invoked
+            // command to an absolute path before consulting policy.
+            if (denied.len == 0 or denied[0] != '/') return fail(diag, error.AbsolutePathRequired, denied);
             rule.deny_cmd = try allocator.dupe(u8, denied);
         } else {
             return fail(diag, error.UnexpectedToken, token);
@@ -366,6 +428,18 @@ fn openSecureConfig(allocator: std.mem.Allocator, path: []const u8) ConfigError!
     return fd;
 }
 
+fn parseDigest(value: []const u8) ParseError![32]u8 {
+    const prefix = "sha256:";
+    if (!std.mem.startsWith(u8, value, prefix)) return error.UnsupportedDigestAlgorithm;
+    const hex = value[prefix.len..];
+    if (hex.len != 64) return error.InvalidDigest;
+    var result: [32]u8 = undefined;
+    for (0..32) |i| {
+        result[i] = std.fmt.parseInt(u8, hex[i * 2 .. i * 2 + 2], 16) catch return error.InvalidDigest;
+    }
+    return result;
+}
+
 fn reportParseError(lineno: usize, diag: Diagnostic) void {
     const prefix = "elev: config:{d}: ";
     switch (diag.err) {
@@ -385,6 +459,9 @@ fn reportParseError(lineno: usize, diag: Diagnostic) void {
         error.UnterminatedKeepenv => std.debug.print(prefix ++ "unterminated keepenv list\n", .{lineno}),
         error.UnterminatedSetenv => std.debug.print(prefix ++ "unterminated setenv list\n", .{lineno}),
         error.InvalidDuration => std.debug.print(prefix ++ "invalid persist duration: {s}\n", .{ lineno, diag.value.? }),
+        error.InvalidUmask => std.debug.print(prefix ++ "invalid octal umask: {s}\n", .{ lineno, diag.value.? }),
+        error.TrailingNotLast => std.debug.print(prefix ++ "'...' must be the last argument matcher: {s}\n", .{ lineno, diag.value.? }),
+        error.DuplicateTrailing => std.debug.print(prefix ++ "duplicate '...'\n", .{lineno}),
         error.InvalidKeepenv => if (diag.value) |value|
             std.debug.print(prefix ++ "invalid keepenv name: {s}\n", .{ lineno, value })
         else
@@ -395,7 +472,15 @@ fn reportParseError(lineno: usize, diag: Diagnostic) void {
             std.debug.print(prefix ++ "setenv requires a braced list\n", .{lineno}),
         error.UnsafeKeepenv => std.debug.print(prefix ++ "unsafe keepenv name: {s}\n", .{ lineno, diag.value.? }),
         error.UnsafeSetenv => std.debug.print(prefix ++ "unsafe setenv target: {s}\n", .{ lineno, diag.value.? }),
+        error.EnvNameTooLong => std.debug.print(prefix ++ "environment name too long: {s}\n", .{ lineno, diag.value.? }),
+        error.CallerValueForbidden => std.debug.print(prefix ++ "setenv target may only take a literal value: {s}\n", .{ lineno, diag.value.? }),
         error.DuplicateSetenv => std.debug.print(prefix ++ "duplicate setenv block\n", .{lineno}),
+        error.InvalidPattern => std.debug.print(prefix ++ "invalid argument pattern: {s}\n", .{ lineno, diag.value.? }),
+        error.MissingDigest => std.debug.print(prefix ++ "digest requires sha256:<64 hex>\n", .{lineno}),
+        error.InvalidDigest => std.debug.print(prefix ++ "invalid sha256 digest: {s}\n", .{ lineno, diag.value.? }),
+        error.UnsupportedDigestAlgorithm => std.debug.print(prefix ++ "unsupported digest algorithm: {s}\n", .{ lineno, diag.value.? }),
+        error.DuplicateDigest => std.debug.print(prefix ++ "duplicate digest\n", .{lineno}),
+        error.DigestWithoutCommand => std.debug.print(prefix ++ "digest requires cmd\n", .{lineno}),
         error.TooManyArguments => std.debug.print(prefix ++ "too many command arguments\n", .{lineno}),
         error.TooManyKeepenv => std.debug.print(prefix ++ "too many keepenv entries\n", .{lineno}),
         error.TooManySetenv => std.debug.print(prefix ++ "too many setenv entries\n", .{lineno}),
@@ -427,7 +512,26 @@ pub fn parseConfig(allocator: std.mem.Allocator, path: []const u8) ConfigError!R
         };
         if (rule) |value| list.items.append(allocator, value) catch return error.OutOfMemory;
     }
+    resolveDenyIdentities(&list);
     return list;
+}
+
+/// Record the filesystem identity of every command a rule can forbid. Doing it
+/// once, up front, keeps rule matching free of filesystem access while still
+/// letting a denial recognize the same file reached under another name.
+pub fn resolveDenyIdentities(rules: *RuleList) void {
+    for (rules.items.items) |*rule| {
+        if (rule.deny_cmd) |denied| rule.deny_cmd_id = common.fileId(denied);
+        if (rule.rule_type == .deny) {
+            if (rule.cmd) |cmd| rule.cmd_id = common.fileId(cmd);
+        }
+    }
+}
+
+fn sameFile(left: ?common.FileId, right: ?common.FileId) bool {
+    const a = left orelse return false;
+    const b = right orelse return false;
+    return a.eql(b);
 }
 
 pub fn findMatchingRule(rules: *const RuleList, context: common.Context) ?*const common.Rule {
@@ -453,21 +557,28 @@ pub fn matchRule(rule: *const common.Rule, context: *const common.Context) bool 
     if (!user_match) return false;
     if (!std.mem.eql(u8, rule.as_user, "*") and !std.mem.eql(u8, rule.as_user, context.target_name)) return false;
     if (context.command.len == 0) return false;
-    if (rule.deny_cmd) |denied| if (std.mem.eql(u8, denied, context.command[0])) return false;
+    const invoked = context.command[0];
+    // A denial also fires when the invoked path is merely another name for the
+    // forbidden file; a permission still requires the exact configured path.
+    if (rule.deny_cmd) |denied| {
+        if (std.mem.eql(u8, denied, invoked)) return false;
+        if (sameFile(rule.deny_cmd_id, context.command_id)) return false;
+    }
     if (rule.cmd) |cmd| {
-        if (!std.mem.eql(u8, cmd, context.command[0])) return false;
-        if (context.command.len != rule.argc + 1) return false;
-        for (rule.args[0..rule.argc], 0..) |pattern_opt, index| {
-            const pattern = pattern_opt.?;
-            var alternatives = std.mem.splitScalar(u8, pattern, ',');
-            var found = false;
-            while (alternatives.next()) |alternative| {
-                if (std.mem.eql(u8, std.mem.trim(u8, alternative, " \t"), context.command[index + 1])) {
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) return false;
+        var command_match = std.mem.eql(u8, cmd, invoked);
+        if (!command_match and rule.rule_type == .deny)
+            command_match = sameFile(rule.cmd_id, context.command_id);
+        if (!command_match) return false;
+        // Without "..." the argument count must match exactly; with it the
+        // matchers constrain only the leading arguments.
+        if (rule.trailing) {
+            if (context.command.len < rule.argc + 1) return false;
+        } else {
+            if (context.command.len != rule.argc + 1) return false;
+        }
+        for (rule.args[0..rule.argc], 0..) |argument_opt, index| {
+            const argument = argument_opt.?;
+            if (!pattern.matches(argument, pattern.classify(argument), context.command[index + 1])) return false;
         }
     }
     return true;
@@ -492,6 +603,35 @@ test "parse and match an exact command rule" {
     const command = [_][]const u8{ "/usr/bin/id", "-u" };
     const context = common.Context{ .user = "root", .target_name = "root", .command = &command };
     try std.testing.expect(matchRule(&rule, &context));
+}
+
+test "glob and regex arguments use full-argument matching" {
+    const allocator = std.testing.allocator;
+    var glob_rule = (try parseRuleLine(allocator, "permit root as root cmd /usr/bin/systemctl restart app-*.service")).?;
+    defer glob_rule.deinit(allocator);
+    const glob_ok = [_][]const u8{ "/usr/bin/systemctl", "restart", "app-api.service" };
+    const glob_bad = [_][]const u8{ "/usr/bin/systemctl", "restart", "evil-app-api.service" };
+    try std.testing.expect(matchRule(&glob_rule, &.{ .user = "root", .target_name = "root", .command = &glob_ok }));
+    try std.testing.expect(!matchRule(&glob_rule, &.{ .user = "root", .target_name = "root", .command = &glob_bad }));
+
+    var regex_rule = (try parseRuleLine(allocator, "permit root as root cmd /bin/kill -9 [0-9]+")).?;
+    defer regex_rule.deinit(allocator);
+    const regex_ok = [_][]const u8{ "/bin/kill", "-9", "1234" };
+    const regex_bad = [_][]const u8{ "/bin/kill", "-9", "12x" };
+    try std.testing.expect(matchRule(&regex_rule, &.{ .user = "root", .target_name = "root", .command = &regex_ok }));
+    try std.testing.expect(!matchRule(&regex_rule, &.{ .user = "root", .target_name = "root", .command = &regex_bad }));
+}
+
+test "digest parses only trailing sha256 values" {
+    const allocator = std.testing.allocator;
+    const hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    var rule = (try parseRuleLine(allocator, "permit root as root cmd /usr/bin/id digest sha256:" ++ hex)).?;
+    defer rule.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 0x01), rule.digest.?[0]);
+    try std.testing.expectEqual(@as(u8, 0xef), rule.digest.?[31]);
+    try std.testing.expectError(error.DigestWithoutCommand, parseRuleLine(allocator, "permit root as root digest sha256:" ++ hex));
+    try std.testing.expectError(error.InvalidDigest, parseRuleLine(allocator, "permit root as root cmd /usr/bin/id digest sha256:00"));
+    try std.testing.expectError(error.UnsupportedDigestAlgorithm, parseRuleLine(allocator, "permit root as root cmd /usr/bin/id digest sha512:" ++ hex));
 }
 
 test "nolog defaults to false and survives rule matching" {
@@ -548,4 +688,133 @@ test "setenv defaults empty and rejects invalid, unsafe, and duplicate blocks" {
     try std.testing.expectError(error.InvalidSetenv, parseRuleLine(std.testing.allocator, "permit setenv {-} root as root"));
     try std.testing.expectError(error.UnsafeSetenv, parseRuleLine(std.testing.allocator, "permit setenv {LD_PRELOAD=x} root as root"));
     try std.testing.expectError(error.DuplicateSetenv, parseRuleLine(std.testing.allocator, "permit setenv {A=x} setenv {B=y} root as root"));
+}
+
+test "empty quoted tokens are reported instead of indexed" {
+    const allocator = std.testing.allocator;
+    try std.testing.expectError(error.MissingSubject, parseRuleLine(allocator, "permit '' as root"));
+    try std.testing.expectError(error.AbsolutePathRequired, parseRuleLine(allocator, "permit alice as root cmd ''"));
+    try std.testing.expectError(error.AbsolutePathRequired, parseRuleLine(allocator, "permit alice as root denycmd ''"));
+}
+
+test "denycmd requires an absolute path to be able to match" {
+    const allocator = std.testing.allocator;
+    try std.testing.expectError(error.AbsolutePathRequired, parseRuleLine(allocator, "permit alice as root denycmd rm"));
+    var rule = (try parseRuleLine(allocator, "permit alice as root denycmd /usr/bin/rm")).?;
+    defer rule.deinit(allocator);
+    try std.testing.expectEqualStrings("/usr/bin/rm", rule.deny_cmd.?);
+}
+
+test "environment names are length bounded and caller copies are restricted" {
+    const allocator = std.testing.allocator;
+    const long = "LC_" ++ ("X" ** (util.max_env_name_len + 1));
+    try std.testing.expectError(error.EnvNameTooLong, parseRuleLine(allocator, "permit keepenv {" ++ long ++ "} root as root"));
+    try std.testing.expectError(error.EnvNameTooLong, parseRuleLine(allocator, "permit setenv {" ++ long ++ "=x} root as root"));
+    try std.testing.expectError(error.CallerValueForbidden, parseRuleLine(allocator, "permit setenv {PATH} root as root"));
+    try std.testing.expectError(error.CallerValueForbidden, parseRuleLine(allocator, "permit setenv {PATH=$OTHER} root as root"));
+    try std.testing.expectError(error.CallerValueForbidden, parseRuleLine(allocator, "permit setenv {HOME} root as root"));
+
+    var literal = (try parseRuleLine(allocator, "permit setenv {PATH=/rule/bin} root as root")).?;
+    defer literal.deinit(allocator);
+    try std.testing.expectEqual(common.SetenvAction.literal, literal.setenv[0].?.action);
+}
+
+test "trailing ellipsis accepts further arguments and only at the end" {
+    const allocator = std.testing.allocator;
+    var rule = (try parseRuleLine(allocator, "permit alice as root cmd /usr/bin/systemctl restart ...")).?;
+    defer rule.deinit(allocator);
+    try std.testing.expect(rule.trailing);
+    try std.testing.expectEqual(@as(usize, 1), rule.argc);
+
+    const none = [_][]const u8{ "/usr/bin/systemctl", "restart" };
+    const one = [_][]const u8{ "/usr/bin/systemctl", "restart", "nginx.service" };
+    const many = [_][]const u8{ "/usr/bin/systemctl", "restart", "a.service", "b.service" };
+    const other = [_][]const u8{ "/usr/bin/systemctl", "reload", "nginx.service" };
+    try std.testing.expect(matchRule(&rule, &.{ .user = "alice", .target_name = "root", .command = &none }));
+    try std.testing.expect(matchRule(&rule, &.{ .user = "alice", .target_name = "root", .command = &one }));
+    try std.testing.expect(matchRule(&rule, &.{ .user = "alice", .target_name = "root", .command = &many }));
+    try std.testing.expect(!matchRule(&rule, &.{ .user = "alice", .target_name = "root", .command = &other }));
+
+    var strict = (try parseRuleLine(allocator, "permit alice as root cmd /usr/bin/systemctl restart")).?;
+    defer strict.deinit(allocator);
+    try std.testing.expect(!strict.trailing);
+    try std.testing.expect(matchRule(&strict, &.{ .user = "alice", .target_name = "root", .command = &none }));
+    try std.testing.expect(!matchRule(&strict, &.{ .user = "alice", .target_name = "root", .command = &one }));
+
+    try std.testing.expectError(error.TrailingNotLast, parseRuleLine(allocator, "permit alice as root cmd /bin/x ... tail"));
+    try std.testing.expectError(error.DuplicateTrailing, parseRuleLine(allocator, "permit alice as root cmd /bin/x ... ..."));
+
+    const hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    var digested = (try parseRuleLine(allocator, "permit alice as root cmd /bin/x ... digest sha256:" ++ hex)).?;
+    defer digested.deinit(allocator);
+    try std.testing.expect(digested.trailing);
+    try std.testing.expect(digested.digest != null);
+
+    // An escaped token is an ordinary literal argument, not the wildcard.
+    var literal = (try parseRuleLine(allocator, "permit alice as root cmd /bin/x \\...")).?;
+    defer literal.deinit(allocator);
+    try std.testing.expect(!literal.trailing);
+    try std.testing.expectEqual(@as(usize, 1), literal.argc);
+    const dots = [_][]const u8{ "/bin/x", "..." };
+    const extra = [_][]const u8{ "/bin/x", "...", "more" };
+    try std.testing.expect(matchRule(&literal, &.{ .user = "alice", .target_name = "root", .command = &dots }));
+    try std.testing.expect(!matchRule(&literal, &.{ .user = "alice", .target_name = "root", .command = &extra }));
+}
+
+test "umask and safeowner are parsed as rule options" {
+    const allocator = std.testing.allocator;
+    var rule = (try parseRuleLine(allocator, "permit safeowner umask=027 alice as root cmd /usr/local/bin/deploy")).?;
+    defer rule.deinit(allocator);
+    try std.testing.expect(rule.safeowner);
+    try std.testing.expectEqual(@as(u16, 0o027), rule.umask.?);
+
+    var plain = (try parseRuleLine(allocator, "permit alice as root")).?;
+    defer plain.deinit(allocator);
+    try std.testing.expect(!plain.safeowner);
+    try std.testing.expect(plain.umask == null);
+
+    try std.testing.expectEqual(@as(u16, 0o022), try parseUmask("0022"));
+    try std.testing.expectEqual(@as(u16, 0o7), try parseUmask("7"));
+    try std.testing.expectError(error.InvalidUmask, parseUmask(""));
+    try std.testing.expectError(error.InvalidUmask, parseUmask("082"));
+    try std.testing.expectError(error.InvalidUmask, parseUmask("7777"));
+    try std.testing.expectError(error.InvalidUmask, parseRuleLine(allocator, "permit umask=999 root as root"));
+}
+
+test "a denial recognizes another name for the same command file" {
+    const allocator = std.testing.allocator;
+    const linked = common.fileId("/bin/env") orelse return error.SkipZigTest;
+    const direct = common.fileId("/usr/bin/env") orelse return error.SkipZigTest;
+    if (!linked.eql(direct)) return error.SkipZigTest;
+
+    const permit = (try parseRuleLine(allocator, "permit alice as root")).?;
+    const deny = (try parseRuleLine(allocator, "deny alice as root cmd /bin/env")).?;
+    const blocked = (try parseRuleLine(allocator, "permit alice as root denycmd /bin/env")).?;
+    var list = RuleList{};
+    defer list.deinit(allocator);
+    try list.items.append(allocator, permit);
+    try list.items.append(allocator, deny);
+    resolveDenyIdentities(&list);
+
+    const command = [_][]const u8{"/usr/bin/env"};
+    const context = common.Context{
+        .user = "alice",
+        .target_name = "root",
+        .command = &command,
+        .command_id = direct,
+    };
+    const matched = findMatchingRule(&list, context).?;
+    try std.testing.expectEqual(common.RuleType.deny, matched.rule_type);
+
+    var guarded = RuleList{};
+    defer guarded.deinit(allocator);
+    try guarded.items.append(allocator, blocked);
+    resolveDenyIdentities(&guarded);
+    try std.testing.expect(findMatchingRule(&guarded, context) == null);
+
+    // A permission still requires the exact configured path.
+    var strict = (try parseRuleLine(allocator, "permit alice as root cmd /bin/env")).?;
+    defer strict.deinit(allocator);
+    strict.cmd_id = linked;
+    try std.testing.expect(!matchRule(&strict, &context));
 }

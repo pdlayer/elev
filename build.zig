@@ -18,6 +18,7 @@ pub fn build(b: *std.Build) void {
         .name = "elev",
         .root_module = root_module,
     });
+    exe.pie = true;
     b.installArtifact(exe);
 
     const test_module = b.createModule(.{

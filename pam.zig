@@ -79,44 +79,98 @@ const OwnedLine = struct {
     }
 };
 
-fn readFail(fd: c_int, stream: ?*c.FILE, line: [*c]u8, capacity: usize, old: *const std.posix.termios, changed: bool) ?OwnedLine {
-    restoreTerminal(fd, old, changed);
-    if (stream != null and stream != c.stdin) _ = c.fclose(stream) else if (fd != -1 and fd != c.STDIN_FILENO) _ = c.close(fd);
-    wipeAndFree(line, capacity);
-    return null;
+/// Longest secret elev is willing to read. The prompt reads from the caller's
+/// own terminal, so an unbounded line would let them grow a root-owned buffer at
+/// will; an over-long line is refused rather than silently truncated.
+const max_password: usize = 1024;
+
+const ReadOutcome = union(enum) { line: usize, interrupted, failed };
+
+fn readPasswordLine(fd: c_int, buf: []u8) ReadOutcome {
+    var len: usize = 0;
+    while (true) {
+        var ch: u8 = 0;
+        const n = c.read(fd, &ch, 1);
+        if (n < 0) {
+            if (errnoPtr().* == c.EINTR) return .interrupted;
+            return .failed;
+        }
+        if (n == 0) return if (len == 0) .failed else .{ .line = len };
+        if (ch == '\n') return .{ .line = len };
+        if (len == buf.len) return .failed;
+        buf[len] = ch;
+        len += 1;
+    }
 }
 
+/// Read one line from the controlling terminal with echo optionally disabled.
+///
+/// A signal must not terminate elev while echo is off, or the caller is left
+/// with a terminal that shows nothing they type. Terminating signals are
+/// therefore recorded, the terminal is restored, and only then is the signal
+/// re-raised with its default disposition. A stop signal suspends the process
+/// with the terminal already restored and re-prompts after it resumes.
 fn readLine(io: std.Io, echo: bool, prompt: ?[*:0]const u8) ?OwnedLine {
-    var old: std.posix.termios = undefined;
-    var changed = false;
-    var line: [*c]u8 = null;
-    var cap: usize = 0;
-    var stream: ?*c.FILE = null;
     const fd = openPromptFd(io);
     if (fd == -1) return null;
-    if (prompt) |p| if (c.fputs(p, c.stderr) == c.EOF) return readFail(fd, stream, line, cap, &old, changed);
-    _ = c.fflush(c.stderr);
-    if (!echo) {
-        old = std.posix.tcgetattr(fd) catch return readFail(fd, stream, line, cap, &old, changed);
-        var new = old;
-        new.lflag.ECHO = false;
-        std.posix.tcsetattr(fd, .FLUSH, new) catch return readFail(fd, stream, line, cap, &old, changed);
-        changed = true;
+    defer if (fd != c.STDIN_FILENO) {
+        _ = c.close(fd);
+    };
+    const storage: [*c]u8 = @ptrCast(c.calloc(max_password + 1, 1) orelse return null);
+    var line = OwnedLine{ .ptr = storage, .bytes = storage[0..0], .capacity = max_password + 1 };
+
+    common.signals.watch(&common.signals.on_prompt);
+    defer common.signals.unwatch(&common.signals.on_prompt);
+    while (true) {
+        var old: std.posix.termios = undefined;
+        var changed = false;
+        if (!echo) {
+            old = std.posix.tcgetattr(fd) catch {
+                line.deinit();
+                return null;
+            };
+            var new = old;
+            new.lflag.ECHO = false;
+            std.posix.tcsetattr(fd, .FLUSH, new) catch {
+                line.deinit();
+                return null;
+            };
+            changed = true;
+        }
+        if (prompt) |p| {
+            if (c.fputs(p, c.stderr) == c.EOF) {
+                restoreTerminal(fd, &old, changed);
+                line.deinit();
+                return null;
+            }
+        }
+        _ = c.fflush(c.stderr);
+
+        const outcome = readPasswordLine(fd, storage[0..max_password]);
+        restoreTerminal(fd, &old, changed);
+        switch (outcome) {
+            .line => |len| {
+                line.bytes = storage[0..len];
+                return line;
+            },
+            .failed => {
+                line.deinit();
+                return null;
+            },
+            .interrupted => {
+                const signo = common.signals.taken() orelse continue;
+                if (common.signals.isStop(signo)) {
+                    common.signals.reraise(signo);
+                    common.signals.watch(&common.signals.on_prompt);
+                    continue;
+                }
+                line.deinit();
+                common.signals.unwatch(&common.signals.on_prompt);
+                common.signals.reraise(signo);
+                return null;
+            },
+        }
     }
-    if (fd == c.STDIN_FILENO) stream = c.stdin else {
-        stream = c.fdopen(fd, "r");
-        if (stream == null) return readFail(fd, stream, line, cap, &old, changed);
-    }
-    const count = c.getline(&line, &cap, stream);
-    if (count == -1) return readFail(fd, stream, line, cap, &old, changed);
-    var len: usize = @intCast(count);
-    if (len > 0 and line[len - 1] == '\n') {
-        len -= 1;
-        line[len] = 0;
-    }
-    restoreTerminal(fd, &old, changed);
-    if (stream != null and stream != c.stdin) _ = c.fclose(stream);
-    return .{ .ptr = line, .bytes = line[0..len], .capacity = cap };
 }
 
 fn passwordPrompt(user: ?[*:0]const u8, prompt: ?[*:0]const u8) ?[*:0]u8 {
@@ -134,45 +188,70 @@ fn userHash(user: []const u8, out: *[17]u8) [:0]const u8 {
     return std.fmt.bufPrintZ(out, "{x:0>16}", .{hashBytes(user)}) catch unreachable;
 }
 
-fn ttyPath(io: std.Io, user: [*:0]const u8, scope: ?[*:0]const u8, out: [*c]u8, len: usize) bool {
+/// Longest single filename elev builds inside the runtime directory.
+const max_name: usize = 256;
+
+/// Name of the timestamp file for this user, terminal, and scope. A device name
+/// can contain '/', so the result is flattened into one component that cannot
+/// escape the runtime directory.
+fn persistName(io: std.Io, user: [*:0]const u8, scope: ?[*:0]const u8, out: *[max_name]u8) ?[:0]const u8 {
     var raw: [c.PATH_MAX]u8 = undefined;
-    if (!controllingTtyPath(io, &raw, raw.len)) return false;
+    if (!controllingTtyPath(io, &raw, raw.len)) return null;
     var tty: [*:0]u8 = @ptrCast(&raw);
     if (c.strncmp(tty, "/dev/", 5) == 0) tty += 5;
     var user_hash_buf: [17]u8 = undefined;
     const user_hash = userHash(std.mem.span(user), &user_hash_buf);
-    const n = if (scope) |s| if (s[0] != 0)
-        c.snprintf(out, len, "%s/%s_%s_%s", common.run_path, user_hash.ptr, tty, s)
+    const scoped: ?[]const u8 = if (scope) |s| if (s[0] != 0) std.mem.span(s) else null else null;
+    const written = if (scoped) |s|
+        std.fmt.bufPrintZ(out, "{s}_{s}_{s}", .{ user_hash, std.mem.span(tty), s }) catch return null
     else
-        c.snprintf(out, len, "%s/%s_%s", common.run_path, user_hash.ptr, tty) else c.snprintf(out, len, "%s/%s_%s", common.run_path, user_hash.ptr, tty);
-    if (n < 0 or @as(usize, @intCast(n)) >= len) return false;
-    var i = common.run_path.len + 1;
-    while (out[i] != 0) : (i += 1) if (out[i] == '/') {
-        out[i] = '_';
-    };
-    return true;
-}
-
-fn validPersistDir() bool {
-    var st: c.struct_stat = undefined;
-    if (c.lstat(common.run_path, &st) != 0) return errnoPtr().* == c.ENOENT;
-    return isMode(st, c.S_IFDIR) and st.st_uid == 0 and (st.st_mode & (c.S_IWGRP | c.S_IWOTH)) == 0;
+        std.fmt.bufPrintZ(out, "{s}_{s}", .{ user_hash, std.mem.span(tty) }) catch return null;
+    for (out[0..written.len]) |*ch| {
+        if (ch.* == '/') ch.* = '_';
+    }
+    return out[0..written.len :0];
 }
 
 fn validPersistFile(st: *const c.struct_stat) bool {
     return isMode(st.*, c.S_IFREG) and st.st_uid == 0 and (st.st_mode & (c.S_IRWXG | c.S_IRWXO)) == 0;
 }
 
-fn ensureRuntimeDir() Error!void {
-    if (!validPersistDir()) return error.PersistenceFailed;
-    const old = c.umask(0o077);
-    if (c.mkdir(common.run_path, 0o700) != 0 and errnoPtr().* != c.EEXIST) {
-        _ = c.umask(old);
-        return error.PersistenceFailed;
-    }
-    _ = c.umask(old);
-    if (!validPersistDir()) return error.PersistenceFailed;
+fn validRuntimeDirFd(fd: c_int) bool {
+    var st: c.struct_stat = undefined;
+    if (c.fstat(fd, &st) != 0) return false;
+    return isMode(st, c.S_IFDIR) and st.st_uid == 0 and (st.st_mode & (c.S_IWGRP | c.S_IWOTH)) == 0;
 }
+
+/// The runtime directory is opened once and validated through its descriptor.
+/// Every timestamp and lock file is then reached with *at() calls relative to
+/// that descriptor, so no component is resolved by name a second time and there
+/// is no window between the check and the use.
+const RuntimeDir = struct {
+    fd: c_int,
+
+    fn open() ?RuntimeDir {
+        const fd = std.posix.openat(std.posix.AT.FDCWD, common.run_path, .{ .DIRECTORY = true, .CLOEXEC = true, .NOFOLLOW = true }, 0) catch return null;
+        if (!validRuntimeDirFd(fd)) {
+            _ = c.close(fd);
+            return null;
+        }
+        return .{ .fd = fd };
+    }
+
+    fn create() Error!RuntimeDir {
+        if (open()) |dir| return dir;
+        const old = c.umask(0o077);
+        const made = c.mkdir(common.run_path, 0o700);
+        _ = c.umask(old);
+        if (made != 0 and errnoPtr().* != c.EEXIST) return error.PersistenceFailed;
+        return open() orelse error.PersistenceFailed;
+    }
+
+    fn close(self: *RuntimeDir) void {
+        if (self.fd != -1) _ = c.close(self.fd);
+        self.fd = -1;
+    }
+};
 
 fn controllingTtyDevice(io: std.Io) ?c.dev_t {
     var close_fd = false;
@@ -191,12 +270,11 @@ fn controllingTtyDevice(io: std.Io) ?c.dev_t {
     return st.st_rdev;
 }
 
-fn authLockPath(io: std.Io, user: []const u8, out: *[c.PATH_MAX]u8) Error![:0]const u8 {
+fn authLockName(io: std.Io, user: []const u8, out: *[max_name]u8) Error![:0]const u8 {
     const device = controllingTtyDevice(io) orelse return error.AuthenticationCoordinationFailed;
     var user_hash_buf: [17]u8 = undefined;
     const user_hash = userHash(user, &user_hash_buf);
-    return std.fmt.bufPrintZ(out, "{s}/auth_{s}_{x}_{x}", .{
-        common.run_path,
+    return std.fmt.bufPrintZ(out, "auth_{s}_{x}_{x}", .{
         user_hash,
         c.major(device),
         c.minor(device),
@@ -206,11 +284,11 @@ fn authLockPath(io: std.Io, user: []const u8, out: *[c.PATH_MAX]u8) Error![:0]co
 const AuthLock = struct {
     fd: c_int,
 
-    fn open(path: [*:0]const u8, expected_uid: c.uid_t) Error!AuthLock {
+    fn openIn(dir_fd: c_int, name: []const u8, expected_uid: c.uid_t) Error!AuthLock {
         const old = c.umask(0o077);
-        const fd = c.open(path, c.O_RDWR | c.O_CREAT | c.O_CLOEXEC | c.O_NOFOLLOW, @as(c.mode_t, 0o600));
+        const opened = std.posix.openat(dir_fd, name, .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true, .NOFOLLOW = true }, 0o600);
         _ = c.umask(old);
-        if (fd == -1) return error.AuthenticationCoordinationFailed;
+        const fd = opened catch return error.AuthenticationCoordinationFailed;
         errdefer _ = c.close(fd);
         var st: c.struct_stat = undefined;
         if (c.fstat(fd, &st) != 0 or !isMode(st, c.S_IFREG) or st.st_uid != expected_uid or
@@ -241,28 +319,11 @@ const AuthLock = struct {
     }
 };
 
-fn coordinateAuthentication(path: [*:0]const u8, expected_uid: c.uid_t, flow: anytype) Error!void {
-    var lock = try AuthLock.open(path, expected_uid);
+fn coordinateAuthentication(dir_fd: c_int, name: []const u8, expected_uid: c.uid_t, flow: anytype) Error!void {
+    var lock = try AuthLock.openIn(dir_fd, name, expected_uid);
     defer lock.deinit();
     try lock.acquire();
     try flow.finish(flow.persistValid());
-}
-
-fn openExisting(path: [*:0]const u8, flags: c_int) c_int {
-    var before: c.struct_stat = undefined;
-    if (c.lstat(path, &before) != 0) return -1;
-    if (isMode(before, c.S_IFLNK)) {
-        errnoPtr().* = c.ELOOP;
-        return -1;
-    }
-    const fd = c.open(path, flags | c.O_NOFOLLOW);
-    if (fd == -1) return -1;
-    var after: c.struct_stat = undefined;
-    if (c.fstat(fd, &after) != 0 or before.st_dev != after.st_dev or before.st_ino != after.st_ino) {
-        _ = c.close(fd);
-        return -1;
-    }
-    return fd;
 }
 
 pub fn timeoutValid(limit: c_long, now: c.time_t, modified: c.time_t) bool {
@@ -270,97 +331,105 @@ pub fn timeoutValid(limit: c_long, now: c.time_t, modified: c.time_t) bool {
 }
 
 fn checkPersist(io: std.Io, user: [*:0]const u8, key: [*:0]const u8, data: []const u8, limit: c_long) bool {
-    if (!validPersistDir()) return false;
-    var path: [c.PATH_MAX]u8 = undefined;
-    if (!ttyPath(io, user, key, &path, path.len)) return false;
-    var st: c.struct_stat = undefined;
-    if (c.lstat(&path, &st) != 0 or !validPersistFile(&st)) return false;
-    const fd = openExisting(@ptrCast(&path), c.O_RDONLY | c.O_CLOEXEC);
-    if (fd == -1) return false;
+    var dir = RuntimeDir.open() orelse return false;
+    defer dir.close();
+    var name_buf: [max_name]u8 = undefined;
+    const name = persistName(io, user, key, &name_buf) orelse return false;
+    const fd = std.posix.openat(dir.fd, name, .{ .CLOEXEC = true, .NOFOLLOW = true }, 0) catch return false;
     defer _ = c.close(fd);
-    if (c.fstat(fd, &st) != 0 or !validPersistFile(&st) or st.st_size < 0 or @as(usize, @intCast(st.st_size)) != data.len) return false;
+    var st: c.struct_stat = undefined;
+    if (c.fstat(fd, &st) != 0 or !validPersistFile(&st)) return false;
+    if (st.st_size < 0 or @as(usize, @intCast(st.st_size)) != data.len) return false;
     var buf: [512]u8 = undefined;
     var offset: usize = 0;
     while (true) {
         const got = std.posix.read(fd, &buf) catch return false;
         if (got == 0) break;
-        const n = got;
-        if (n > data.len - offset or !std.mem.eql(u8, data[offset..][0..n], buf[0..n])) return false;
-        offset += n;
+        if (got > data.len - offset or !std.mem.eql(u8, data[offset..][0..got], buf[0..got])) return false;
+        offset += got;
     }
     return offset == data.len and timeoutValid(limit, c.time(null), st.st_mtim.tv_sec);
 }
 
+fn openTimestamp(dir_fd: c_int, name: []const u8) !c_int {
+    if (std.posix.openat(dir_fd, name, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .CLOEXEC = true, .NOFOLLOW = true }, 0o600)) |fd| {
+        return fd;
+    } else |err| {
+        if (err != error.PathAlreadyExists) return err;
+    }
+    return std.posix.openat(dir_fd, name, .{ .ACCMODE = .RDWR, .CLOEXEC = true, .NOFOLLOW = true }, 0);
+}
+
 fn updatePersist(io: std.Io, user: [*:0]const u8, key: [*:0]const u8, data: []const u8) Error!void {
-    try ensureRuntimeDir();
-    var path: [c.PATH_MAX]u8 = undefined;
-    if (!ttyPath(io, user, key, &path, path.len)) return;
+    var dir = try RuntimeDir.create();
+    defer dir.close();
+    var name_buf: [max_name]u8 = undefined;
+    const name = persistName(io, user, key, &name_buf) orelse return;
     const private = c.umask(0o077);
-    var fd = c.open(&path, c.O_RDWR | c.O_CREAT | c.O_EXCL | c.O_CLOEXEC, @as(c.mode_t, 0o600));
+    const opened = openTimestamp(dir.fd, name);
     _ = c.umask(private);
-    if (fd == -1 and errnoPtr().* == c.EEXIST) fd = openExisting(@ptrCast(&path), c.O_RDWR | c.O_CLOEXEC);
-    if (fd == -1) return error.PersistenceFailed;
+    const fd = opened catch return error.PersistenceFailed;
     defer _ = c.close(fd);
     var st: c.struct_stat = undefined;
     if (c.fstat(fd, &st) != 0 or !validPersistFile(&st)) return error.PersistenceFailed;
+    // Truncate before writing: a partial file fails the length and content check
+    // on the next visit, so an interrupted update only costs a re-authentication.
+    if (c.ftruncate(fd, 0) != 0) return error.PersistenceFailed;
     if (c.lseek(fd, 0, c.SEEK_SET) == -1) return error.PersistenceFailed;
-    if (data.len != 0) {
-        var written: usize = 0;
-        while (written < data.len) {
-            const n = c.write(fd, data[written..].ptr, data.len - written);
-            if (n < 0) return error.PersistenceFailed;
-            written += @intCast(n);
-        }
+    var written: usize = 0;
+    while (written < data.len) {
+        const n = c.write(fd, data[written..].ptr, data.len - written);
+        if (n <= 0) return error.PersistenceFailed;
+        written += @intCast(n);
     }
-    if (c.ftruncate(fd, @intCast(data.len)) != 0) return error.PersistenceFailed;
 }
 
-fn unlinkPath(path: [*:0]const u8) Error!void {
-    if (c.unlink(path) != 0) {
-        if (errnoPtr().* != c.ENOENT) return error.PersistenceFailed;
+fn unlinkEntry(dir_fd: c_int, name: [*:0]const u8) Error!void {
+    if (c.unlinkat(dir_fd, name, 0) != 0 and errnoPtr().* != c.ENOENT) return error.PersistenceFailed;
+}
+
+fn unlinkMatching(dir_fd: c_int, prefix: []const u8) Error!void {
+    // fdopendir takes ownership of the descriptor it is handed, so iterate over a
+    // duplicate and leave the caller's descriptor usable for unlinkat.
+    const iter_fd = c.dup(dir_fd);
+    if (iter_fd == -1) return error.PersistenceFailed;
+    _ = c.fcntl(iter_fd, c.F_SETFD, c.FD_CLOEXEC);
+    const stream = c.fdopendir(iter_fd) orelse {
+        _ = c.close(iter_fd);
+        return error.PersistenceFailed;
+    };
+    defer _ = c.closedir(stream);
+    while (c.readdir(stream)) |entry| {
+        const name = std.mem.span(@as([*:0]const u8, @ptrCast(&entry.*.d_name)));
+        if (!std.mem.startsWith(u8, name, prefix)) continue;
+        try unlinkEntry(dir_fd, name.ptr);
     }
 }
 
 fn reset(io: std.Io, allocator: std.mem.Allocator, user: []const u8, all: bool) Error!void {
-    if (!validPersistDir()) return error.PersistenceFailed;
     const user_z = allocator.dupeZ(u8, user) catch return error.OutOfMemory;
     defer allocator.free(user_z);
     var user_hash_buf: [17]u8 = undefined;
     const user_hash = userHash(user, &user_hash_buf);
-    var prefix: [c.PATH_MAX]u8 = undefined;
-    var path: [c.PATH_MAX]u8 = undefined;
-    var prefix_name: []const u8 = "";
+    var dir = RuntimeDir.open() orelse return;
+    defer dir.close();
+
+    var prefix_buf: [max_name]u8 = undefined;
+    var prefix: []const u8 = "";
     if (all) {
-        _ = c.snprintf(&prefix, prefix.len, "%s/%s_", common.run_path, user_hash.ptr);
-        prefix_name = std.mem.sliceTo(&prefix, 0)[common.run_path.len + 1 ..];
-    } else if (ttyPath(io, user_z.ptr, null, &prefix, prefix.len)) {
-        var n = c.strlen(&prefix);
-        if (n + 1 < prefix.len) {
-            prefix[n] = '_';
-            n += 1;
-            prefix[n] = 0;
-            prefix_name = std.mem.sliceTo(&prefix, 0)[common.run_path.len + 1 ..];
+        prefix = std.fmt.bufPrint(&prefix_buf, "{s}_", .{user_hash}) catch return error.PersistenceFailed;
+    } else {
+        var name_buf: [max_name]u8 = undefined;
+        if (persistName(io, user_z.ptr, null, &name_buf)) |name| {
+            // Every scoped entry for this terminal, plus the unscoped one.
+            prefix = std.fmt.bufPrint(&prefix_buf, "{s}_", .{name}) catch return error.PersistenceFailed;
+            try unlinkEntry(dir.fd, name.ptr);
         }
     }
-    if (prefix_name.len != 0) {
-        var dir = std.Io.Dir.openDirAbsolute(io, common.run_path, .{ .iterate = true }) catch |err| switch (err) {
-            error.FileNotFound => null,
-            else => return error.PersistenceFailed,
-        };
-        if (dir) |*opened| {
-            defer opened.close(io);
-            var it = opened.iterateAssumeFirstIteration();
-            while (it.next(io) catch return error.PersistenceFailed) |entry| {
-                if (!std.mem.startsWith(u8, entry.name, prefix_name)) continue;
-                if (entry.kind == .sym_link) continue;
-                const full = std.fmt.bufPrintZ(&path, "{s}/{s}", .{ common.run_path, entry.name }) catch return error.PersistenceFailed;
-                try unlinkPath(full.ptr);
-            }
-        }
-    }
-    if (!all and ttyPath(io, user_z.ptr, null, &path, path.len)) try unlinkPath(@ptrCast(&path));
-    _ = c.snprintf(&path, path.len, "%s/%s_notty", common.run_path, user_hash.ptr);
-    try unlinkPath(@ptrCast(&path));
+    if (prefix.len != 0) try unlinkMatching(dir.fd, prefix);
+    var notty_buf: [max_name]u8 = undefined;
+    const notty = std.fmt.bufPrintZ(&notty_buf, "{s}_notty", .{user_hash}) catch return error.PersistenceFailed;
+    try unlinkEntry(dir.fd, notty.ptr);
 }
 
 pub fn resetPersistence(io: std.Io, allocator: std.mem.Allocator, user: []const u8) Error!void {
@@ -414,8 +483,13 @@ pub const Session = struct {
     app: *AppState,
     state: *PamClient.ConvState,
     client: PamClient,
+    closed: bool = false,
 
+    /// Idempotent: execution.run tears the session down as soon as the command
+    /// has been reaped, while callers keep a defer for their early-exit paths.
     pub fn deinit(self: *Session) void {
+        if (self.closed) return;
+        self.closed = true;
         self.client.deinit();
         self.allocator.free(self.app.user);
         self.allocator.destroy(self.state);
@@ -473,13 +547,14 @@ pub fn authenticate(io: std.Io, allocator: std.mem.Allocator, user: []const u8, 
     if (skip_initial) {
         try flow.finish(true);
     } else {
-        try ensureRuntimeDir();
-        var lock_path_buf: [c.PATH_MAX]u8 = undefined;
-        const lock_path = try authLockPath(io, user, &lock_path_buf);
+        var dir = try RuntimeDir.create();
+        defer dir.close();
+        var lock_name_buf: [max_name]u8 = undefined;
+        const lock_name = try authLockName(io, user, &lock_name_buf);
         // Recheck persistence only after this TTY's conversation lock is held.
         // The lock covers PAM conversation/session setup and cache publication,
         // but is closed before execution.run can fork or exec the command.
-        try coordinateAuthentication(lock_path.ptr, 0, &flow);
+        try coordinateAuthentication(dir.fd, lock_name, 0, &flow);
     }
     return .{ .allocator = allocator, .app = app, .state = state, .client = client };
 }
@@ -497,12 +572,21 @@ pub fn serializeCacheScope(allocator: std.mem.Allocator, context: *const common.
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
     try field(&out, allocator, context.target_name);
+    // The subject kind matters: a group and a user can share a name, and the
+    // authentication requirements of a rule are part of what was authorized.
+    try field(&out, allocator, if (rule.is_group) "group" else "user");
     try field(&out, allocator, rule.who);
     try field(&out, allocator, rule.as_user);
     try field(&out, allocator, rule.cmd);
     try field(&out, allocator, rule.deny_cmd);
     for (rule.args[0..rule.argc]) |arg| try field(&out, allocator, arg);
     try field(&out, allocator, null);
+    var flags_buf: [64]u8 = undefined;
+    const flags = std.fmt.bufPrint(&flags_buf, "persist={d} nopass={d}", .{
+        rule.persist,
+        @intFromBool(rule.nopass),
+    }) catch return error.OutOfMemory;
+    try field(&out, allocator, flags);
     for (context.command) |arg| try field(&out, allocator, arg);
     return out.toOwnedSlice(allocator);
 }
@@ -531,14 +615,29 @@ test "secure cleanup wipes the full allocation capacity" {
     try std.testing.expectEqualSlices(u8, &([_]u8{0} ** 32), &allocation);
 }
 
-test "persistence scope serialization matches C field order and format" {
+test "persistence scope serialization distinguishes subjects and requirements" {
     var rule = common.Rule{ .rule_type = .permit, .who = @constCast("alice"), .as_user = @constCast("root"), .cmd = @constCast("/bin/id") };
     rule.args[0] = @constCast("-u");
     rule.argc = 1;
     const context = common.Context{ .user = "alice", .target_name = "root", .command = &.{ "/bin/id", "-u" } };
     const got = try serializeCacheScope(std.testing.allocator, &context, &rule);
     defer std.testing.allocator.free(got);
-    try std.testing.expectEqualStrings("4:root\n5:alice\n4:root\n7:/bin/id\n0:\n2:-u\n0:\n7:/bin/id\n2:-u\n", got);
+    try std.testing.expectEqualStrings(
+        "4:root\n4:user\n5:alice\n4:root\n7:/bin/id\n0:\n2:-u\n0:\n18:persist=0 nopass=0\n7:/bin/id\n2:-u\n",
+        got,
+    );
+
+    var group = rule;
+    group.is_group = true;
+    const grouped = try serializeCacheScope(std.testing.allocator, &context, &group);
+    defer std.testing.allocator.free(grouped);
+    try std.testing.expect(!std.mem.eql(u8, got, grouped));
+
+    var relaxed = rule;
+    relaxed.nopass = true;
+    const without_password = try serializeCacheScope(std.testing.allocator, &context, &relaxed);
+    defer std.testing.allocator.free(without_password);
+    try std.testing.expect(!std.mem.eql(u8, got, without_password));
 }
 
 test "persistence username hash is fixed-width lowercase hex" {
@@ -610,6 +709,11 @@ const TestLockDir = struct {
         return std.fmt.bufPrintZ(out, "{s}/{s}", .{ self.path, name });
     }
 
+    fn openFd(self: *const TestLockDir) !c_int {
+        return std.posix.openat(std.posix.AT.FDCWD, self.path, .{ .DIRECTORY = true, .CLOEXEC = true }, 0) catch
+            return error.TestUnexpectedResult;
+    }
+
     fn deinit(self: *TestLockDir, allocator: std.mem.Allocator) void {
         var dir = std.Io.Dir.openDirAbsolute(std.testing.io, self.path, .{ .iterate = true }) catch {
             allocator.free(self.path);
@@ -630,8 +734,8 @@ const TestLockDir = struct {
 test "same authentication key excludes a concurrent process" {
     var temp = try TestLockDir.init(std.testing.allocator);
     defer temp.deinit(std.testing.allocator);
-    var path_buf: [c.PATH_MAX]u8 = undefined;
-    const path = try temp.lockPath("same", &path_buf);
+    const dir_fd = try temp.openFd();
+    defer _ = c.close(dir_fd);
     var start: [2]c_int = undefined;
     var result: [2]c_int = undefined;
     try std.testing.expectEqual(@as(c_int, 0), c.pipe(&start));
@@ -651,13 +755,13 @@ test "same authentication key excludes a concurrent process" {
         _ = c.close(start[1]);
         _ = c.close(result[0]);
         _ = testReadByte(start[0]) catch c._exit(2);
-        var contender = AuthLock.open(path.ptr, c.getuid()) catch c._exit(3);
+        var contender = AuthLock.openIn(dir_fd, "same", c.getuid()) catch c._exit(3);
         defer contender.deinit();
         const acquired = contender.tryAcquire() catch c._exit(4);
         testWriteByte(result[1], if (acquired) 1 else 0) catch c._exit(5);
         c._exit(0);
     }
-    var owner = try AuthLock.open(path.ptr, c.getuid());
+    var owner = try AuthLock.openIn(dir_fd, "same", c.getuid());
     defer owner.deinit();
     try owner.acquire();
     try testWriteByte(start[1], 1);
@@ -668,14 +772,12 @@ test "same authentication key excludes a concurrent process" {
 test "different authentication keys do not block each other" {
     var temp = try TestLockDir.init(std.testing.allocator);
     defer temp.deinit(std.testing.allocator);
-    var path_a_buf: [c.PATH_MAX]u8 = undefined;
-    var path_b_buf: [c.PATH_MAX]u8 = undefined;
-    const path_a = try temp.lockPath("tty-a", &path_a_buf);
-    const path_b = try temp.lockPath("tty-b", &path_b_buf);
-    var owner = try AuthLock.open(path_a.ptr, c.getuid());
+    const dir_fd = try temp.openFd();
+    defer _ = c.close(dir_fd);
+    var owner = try AuthLock.openIn(dir_fd, "tty-a", c.getuid());
     defer owner.deinit();
     try owner.acquire();
-    var other = try AuthLock.open(path_b.ptr, c.getuid());
+    var other = try AuthLock.openIn(dir_fd, "tty-b", c.getuid());
     defer other.deinit();
     try std.testing.expect(try other.tryAcquire());
 }
@@ -698,9 +800,9 @@ const TestAuthFlow = struct {
 test "waiting authentication rechecks persistence after acquiring lock" {
     var temp = try TestLockDir.init(std.testing.allocator);
     defer temp.deinit(std.testing.allocator);
-    var lock_buf: [c.PATH_MAX]u8 = undefined;
+    const dir_fd = try temp.openFd();
+    defer _ = c.close(dir_fd);
     var marker_buf: [c.PATH_MAX]u8 = undefined;
-    const lock_path = try temp.lockPath("shared", &lock_buf);
     const marker_path = try temp.lockPath("persist", &marker_buf);
     var start: [2]c_int = undefined;
     var result: [2]c_int = undefined;
@@ -722,10 +824,10 @@ test "waiting authentication rechecks persistence after acquiring lock" {
         _ = c.close(result[0]);
         _ = testReadByte(start[0]) catch c._exit(2);
         var flow = TestAuthFlow{ .marker = marker_path.ptr, .result_fd = result[1] };
-        coordinateAuthentication(lock_path.ptr, c.getuid(), &flow) catch c._exit(3);
+        coordinateAuthentication(dir_fd, "shared", c.getuid(), &flow) catch c._exit(3);
         c._exit(0);
     }
-    var owner = try AuthLock.open(lock_path.ptr, c.getuid());
+    var owner = try AuthLock.openIn(dir_fd, "shared", c.getuid());
     try owner.acquire();
     try testWriteByte(start[1], 1);
     const marker_fd = c.open(marker_path.ptr, c.O_WRONLY | c.O_CREAT | c.O_EXCL | c.O_CLOEXEC, @as(c.mode_t, 0o600));
@@ -739,13 +841,13 @@ test "waiting authentication rechecks persistence after acquiring lock" {
 test "authentication lock is released on error path" {
     var temp = try TestLockDir.init(std.testing.allocator);
     defer temp.deinit(std.testing.allocator);
-    var lock_buf: [c.PATH_MAX]u8 = undefined;
+    const dir_fd = try temp.openFd();
+    defer _ = c.close(dir_fd);
     var marker_buf: [c.PATH_MAX]u8 = undefined;
-    const lock_path = try temp.lockPath("error", &lock_buf);
     const marker_path = try temp.lockPath("absent", &marker_buf);
     var flow = TestAuthFlow{ .marker = marker_path.ptr, .result_fd = -1, .fail = true };
-    try std.testing.expectError(error.AuthenticationFailed, coordinateAuthentication(lock_path.ptr, c.getuid(), &flow));
-    var next = try AuthLock.open(lock_path.ptr, c.getuid());
+    try std.testing.expectError(error.AuthenticationFailed, coordinateAuthentication(dir_fd, "error", c.getuid(), &flow));
+    var next = try AuthLock.openIn(dir_fd, "error", c.getuid());
     defer next.deinit();
     try std.testing.expect(try next.tryAcquire());
 }

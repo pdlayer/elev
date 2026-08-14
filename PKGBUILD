@@ -8,18 +8,19 @@ depends=('pam')
 makedepends=('zig')
 install=elev.install
 backup=('etc/pam.d/elev')
-source=('main.zig' 'common.zig' 'config.zig' 'pam.zig' 'execution.zig' 'util.zig' 'build.zig' 'build.zig.zon' 'elev.1' 'elev.5' 'elev.7' 'Makefile' 'BSDmakefile' 'elev.bash' 'elev.zsh' 'elev.fish' 'elev.install' 'elev.pam')
-sha256sums=('8259a4d73fab8634520625e6a0072d79eb4be88684d2ea9a5494277c85155c05'
-            '924eea60bafd13cda482cdebb3fc0c6245fd6864b7426b07db369d27cb4fe756'
-            'ebbbb354726b4f3b6c5798f9459a99e0dea287beb10ac861fd72c4a45afab9d8'
-            'ce4f36d15804d7131b526988fc1e5396f5f8db7fd9daad5749d90b271f36eef1'
-            '77e3a9e4013061cffda5ff4f773b98addfd98766b80d038487be973915be16e1'
-            '8593242fc0fc48385a6d41f59844c2b3a6d17a37a220bced3e1e08c29d39b8d9'
-            '4a715097ff08e23b5f57f62e64434e6a93d18adc5649415b3b07fdd14703ba70'
+source=('main.zig' 'common.zig' 'config.zig' 'pam.zig' 'execution.zig' 'util.zig' 'pattern.zig' 'build.zig' 'build.zig.zon' 'elev.1' 'elev.5' 'elev.7' 'Makefile' 'BSDmakefile' 'elev.bash' 'elev.zsh' 'elev.fish' 'elev.install' 'elev.pam')
+sha256sums=('31c5838a930ab284694f06d7d38fe65bfae1462ac30b070d62390ceba6529d46'
+            '20f014751eab7b62b1d9a21bd143e6004fc53eff86290c8a273b604034915f35'
+            'b8c16dca6a723e25dd12603be0865c7f785c225edf4e36f44ca92f615b1e4c5d'
+            '31607b537d0a9633d48797d0e3ccb63f0709598b13fa75893f47c4ce3effbfff'
+            '8c1de5856141171407b235794ca971b1ee4bf9903e97410838c7f8e0245144c2'
+            'bb8687142ebac0f97a5240ca568b55a3f22d75134423c4957b70f5d0a9f3d160'
+            '8d1f5fc0dd31e2ea58f87cd5a1e6b60ee9c726f6e7c8b3da043da958f4dd7b80'
+            'df945971d2292a6fefb08abb15bb6edc52e661d992c372f650c0ca52c8cd687e'
             'd38acd9922c579b1d023499a4f84ba737f30a6b49e980ed76ebeae484a39e18b'
-            '8a4eee37009813f4a49415a1571a93d75abe977eff5ee3cb6bb02da3a35ab2c8'
-            '16fdde09efe0ff8bd8ca98fee1c9f4414688c562aaf5842eab83d6507fdae844'
-            '50068a908928598b5bfe49826fa919a4ce439bffca5075478daa426c80f778cb'
+            '8fada52f28a9f2c822108ef0a1ed13a1df7dd1c6766bc629a00ba9b9cc1cc38c'
+            '8a081458f12180bb55ae482424ccdbd2de4dd3090e4debcae9c452510192d541'
+            '0b2d397d961dc3ae4b27abb3a8d4c1480fe33f042c3442e48632b946d02faf34'
             'd9ef10a4d29b86ffe8b69515762f677a4f8db16da8402ca0bbaef7dd74446987'
             'a6969e3f718fce21230f529a206577c235eb57942984cf6d6fe0f9c37917a869'
             'bbdf870e6dacbe79e153ae17bd9ddd0422fcdad44d11dda152c0438649c1b3f2'

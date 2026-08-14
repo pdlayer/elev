@@ -6,6 +6,8 @@ pub const c = @cImport({
     @cInclude("grp.h");
     @cInclude("pwd.h");
     @cInclude("stdlib.h");
+    @cInclude("sys/stat.h");
+    @cInclude("syslog.h");
     @cInclude("unistd.h");
 });
 
@@ -14,9 +16,101 @@ pub const config_path = "/etc/elev/conf";
 pub const run_path = "/var/run/elev";
 pub const safe_path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 pub const default_persist_seconds: c_long = 300;
+/// Bits elev forces into the command's file-creation mask when policy does not
+/// state one, so that a caller cannot make a privileged command produce
+/// group- or world-writable files.
+pub const default_umask_floor: u16 = 0o022;
 pub const max_argc: usize = 64;
 pub const max_env_keep: usize = 64;
 pub const max_setenv: usize = 64;
+pub const max_path: usize = 4096;
+
+/// Filesystem identity of an executable. Policy comparison uses it in addition
+/// to the textual path so that a symbolic link or an alternate spelling of the
+/// same file cannot slip past a deny rule.
+pub const FileId = struct {
+    dev: c.dev_t,
+    ino: c.ino_t,
+
+    pub fn eql(self: FileId, other: FileId) bool {
+        return self.dev == other.dev and self.ino == other.ino;
+    }
+};
+
+/// Identity of a regular file, following symbolic links. Null when the path
+/// does not resolve to a regular file.
+pub fn fileIdZ(path: [*:0]const u8) ?FileId {
+    var st: c.struct_stat = undefined;
+    if (c.stat(path, &st) != 0) return null;
+    if ((st.st_mode & c.S_IFMT) != c.S_IFREG) return null;
+    return .{ .dev = st.st_dev, .ino = st.st_ino };
+}
+
+pub fn fileId(path: []const u8) ?FileId {
+    var buf: [max_path]u8 = undefined;
+    if (path.len == 0 or path.len >= buf.len) return null;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    return fileIdZ(@ptrCast(&buf));
+}
+
+fn isExecutableFileZ(path: [*:0]const u8) bool {
+    var st: c.struct_stat = undefined;
+    if (c.stat(path, &st) != 0) return false;
+    if ((st.st_mode & c.S_IFMT) != c.S_IFREG) return false;
+    return (st.st_mode & (c.S_IXUSR | c.S_IXGRP | c.S_IXOTH)) != 0;
+}
+
+/// Collapse duplicate separators and resolve "." and ".." textually, without
+/// touching the filesystem. Symbolic links are deliberately preserved so that a
+/// policy naming a symlinked path keeps working.
+pub fn canonicalizeAbsolute(allocator: std.mem.Allocator, path: []const u8) std.mem.Allocator.Error![]u8 {
+    var parts = std.ArrayList([]const u8).empty;
+    defer parts.deinit(allocator);
+    var components = std.mem.tokenizeScalar(u8, path, '/');
+    while (components.next()) |part| {
+        if (std.mem.eql(u8, part, ".")) continue;
+        if (std.mem.eql(u8, part, "..")) {
+            if (parts.items.len != 0) _ = parts.pop();
+            continue;
+        }
+        try parts.append(allocator, part);
+    }
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    for (parts.items) |part| {
+        try out.append(allocator, '/');
+        try out.appendSlice(allocator, part);
+    }
+    if (out.items.len == 0) try out.append(allocator, '/');
+    return out.toOwnedSlice(allocator);
+}
+
+/// Turn the command as typed into the absolute path elev will actually execute,
+/// performing the bare-name search through elev's own secure PATH instead of
+/// leaving it to the child's exec. Policy therefore compares the same path that
+/// runs. Unresolvable names are returned unchanged so that exec reports them.
+pub fn resolveCommandPath(allocator: std.mem.Allocator, name: []const u8) std.mem.Allocator.Error![]u8 {
+    if (name.len == 0) return allocator.dupe(u8, name);
+    if (name[0] == '/') return canonicalizeAbsolute(allocator, name);
+    var buf: [max_path]u8 = undefined;
+    if (std.mem.indexOfScalar(u8, name, '/') != null) {
+        var cwd_buf: [max_path]u8 = undefined;
+        const cwd_raw = std.c.getcwd(&cwd_buf, cwd_buf.len) orelse return allocator.dupe(u8, name);
+        const cwd = std.mem.span(@as([*:0]u8, @ptrCast(cwd_raw)));
+        const joined = std.fmt.bufPrint(&buf, "{s}/{s}", .{ cwd, name }) catch
+            return allocator.dupe(u8, name);
+        return canonicalizeAbsolute(allocator, joined);
+    }
+    var directories = std.mem.tokenizeScalar(u8, safe_path, ':');
+    while (directories.next()) |directory| {
+        if (directory.len == 0 or directory[0] != '/') continue;
+        const candidate = std.fmt.bufPrintZ(&buf, "{s}/{s}", .{ directory, name }) catch continue;
+        if (!isExecutableFileZ(candidate.ptr)) continue;
+        return canonicalizeAbsolute(allocator, candidate);
+    }
+    return allocator.dupe(u8, name);
+}
 
 pub const RuleType = enum { permit, deny };
 
@@ -35,8 +129,22 @@ pub const Rule = struct {
     as_user: []u8,
     cmd: ?[]u8 = null,
     deny_cmd: ?[]u8 = null,
+    /// Filesystem identity of `cmd` and `deny_cmd`, filled in after parsing for
+    /// the rules that can forbid a command. Only ever used to widen a denial.
+    cmd_id: ?FileId = null,
+    deny_cmd_id: ?FileId = null,
     args: [max_argc]?[]u8 = [_]?[]u8{null} ** max_argc,
     argc: usize = 0,
+    /// `...` was given after the argument matchers: any further arguments are
+    /// accepted, and the matchers only constrain the leading ones.
+    trailing: bool = false,
+    digest: ?[32]u8 = null,
+    /// Refuse to run the command unless the file and its directory are owned by
+    /// root and unwritable by anyone else.
+    safeowner: bool = false,
+    /// File-creation mask for the command, masked to 0o777 during parsing. Null
+    /// means the built-in default.
+    umask: ?u16 = null,
     nopass: bool = false,
     nolog: bool = false,
     persist: c_long = 0,
@@ -62,12 +170,221 @@ pub const Rule = struct {
 
 pub const ContextError = error{ CurrentUserLookupFailed, GroupsLookupFailed, UnknownTargetUser, OutOfMemory };
 
+/// Audit channel. Every message is bound to elev's own identity and the
+/// authorization facility, and caller-controlled bytes are escaped and passed as
+/// a "%s" argument so a command line can neither forge a log line nor be read as
+/// a format string.
+pub const audit = struct {
+    const max_message: usize = 2048;
+
+    pub const Priority = enum { info, notice, warning };
+
+    pub const Event = struct {
+        priority: Priority = .warning,
+        kind: []const u8,
+        user: []const u8,
+        target: []const u8 = "",
+        tty: ?[]const u8 = null,
+        command: []const []const u8 = &.{},
+        detail: ?[]const u8 = null,
+    };
+
+    /// Must run before anything else can reach syslog, otherwise the identity
+    /// falls back to a caller-chosen argv[0] and the user facility.
+    pub fn open() void {
+        c.openlog("elev", c.LOG_PID | c.LOG_NDELAY, c.LOG_AUTHPRIV);
+    }
+
+    pub fn close() void {
+        c.closelog();
+    }
+
+    pub fn record(event: Event) void {
+        var storage: [max_message]u8 = undefined;
+        var out = Builder{ .buf = &storage };
+        out.plain(event.kind);
+        out.plain(": user=");
+        out.quoted(event.user);
+        if (event.target.len != 0) {
+            out.plain(" target=");
+            out.quoted(event.target);
+        }
+        if (event.tty) |tty| {
+            out.plain(" tty=");
+            out.quoted(tty);
+        }
+        if (event.detail) |detail| {
+            out.plain(" detail=");
+            out.quoted(detail);
+        }
+        if (event.command.len != 0) {
+            out.plain(" cmd=");
+            for (event.command, 0..) |argument, index| {
+                if (index != 0) out.byte(' ');
+                out.quoted(argument);
+            }
+        }
+        const priority: c_int = switch (event.priority) {
+            .info => c.LOG_INFO,
+            .notice => c.LOG_NOTICE,
+            .warning => c.LOG_WARNING,
+        };
+        c.syslog(priority, "%s", out.finish().ptr);
+    }
+
+    /// Name of the controlling terminal without the "/dev/" prefix, or null when
+    /// the caller has none.
+    pub fn ttyName(buf: []u8) ?[]const u8 {
+        var fd: std.posix.fd_t = 0;
+        var opened = false;
+        if (std.posix.openat(std.posix.AT.FDCWD, "/dev/tty", .{ .CLOEXEC = true }, 0)) |value| {
+            fd = value;
+            opened = true;
+        } else |_| {}
+        defer if (opened) {
+            _ = c.close(fd);
+        };
+        const raw = c.ttyname(fd) orelse return null;
+        var name = std.mem.span(raw);
+        if (std.mem.startsWith(u8, name, "/dev/")) name = name["/dev/".len..];
+        if (name.len == 0 or name.len >= buf.len) return null;
+        @memcpy(buf[0..name.len], name);
+        return buf[0..name.len];
+    }
+
+    const Builder = struct {
+        buf: []u8,
+        len: usize = 0,
+        truncated: bool = false,
+
+        fn room(self: *Builder, count: usize) bool {
+            if (self.len + count + 1 > self.buf.len) {
+                self.truncated = true;
+                return false;
+            }
+            return true;
+        }
+
+        fn byte(self: *Builder, ch: u8) void {
+            if (!self.room(1)) return;
+            self.buf[self.len] = ch;
+            self.len += 1;
+        }
+
+        fn plain(self: *Builder, bytes: []const u8) void {
+            for (bytes) |ch| self.byte(ch);
+        }
+
+        fn quoted(self: *Builder, bytes: []const u8) void {
+            self.byte('"');
+            for (bytes) |ch| {
+                if (ch >= 0x20 and ch < 0x7f and ch != '"' and ch != '\\') {
+                    self.byte(ch);
+                    continue;
+                }
+                if (!self.room(4)) break;
+                const digits = "0123456789abcdef";
+                self.byte('\\');
+                self.byte('x');
+                self.byte(digits[ch >> 4]);
+                self.byte(digits[ch & 0x0f]);
+            }
+            self.byte('"');
+        }
+
+        fn finish(self: *Builder) [:0]u8 {
+            if (self.truncated) {
+                const mark = "...";
+                const start = if (self.len + mark.len + 1 > self.buf.len)
+                    self.buf.len - mark.len - 1
+                else
+                    self.len;
+                @memcpy(self.buf[start..][0..mark.len], mark);
+                self.len = start + mark.len;
+            }
+            self.buf[self.len] = 0;
+            return self.buf[0..self.len :0];
+        }
+    };
+};
+
+/// Signal bookkeeping shared by the password prompt and the command wait loop.
+///
+/// Both leave the terminal in a modified state for a while: the prompt turns
+/// echo off, and a child command may reconfigure the line discipline. A
+/// default-disposition signal would kill elev before either is undone, leaving
+/// the caller with an unusable terminal. Handlers therefore only record the
+/// signal, and optionally forward it to the child; the normal cleanup path still
+/// runs, and the caller decides whether to re-raise.
+pub const signals = struct {
+    pub const Sig = std.posix.SIG;
+
+    pub const on_wait = [_]Sig{ .INT, .QUIT, .TERM, .HUP };
+    pub const on_prompt = [_]Sig{ .INT, .QUIT, .TERM, .HUP, .TSTP };
+
+    /// Zero is not a valid signal number, so it doubles as "nothing pending".
+    var pending = std.atomic.Value(u32).init(0);
+    var forward_pid = std.atomic.Value(i32).init(0);
+
+    fn recordSignal(signo: Sig) callconv(.c) void {
+        pending.store(@intFromEnum(signo), .monotonic);
+        const pid = forward_pid.load(.monotonic);
+        if (pid > 0) _ = std.c.kill(pid, signo);
+    }
+
+    fn apply(signo: Sig, handler: ?std.posix.Sigaction.handler_fn) void {
+        var action = std.posix.Sigaction{
+            .handler = .{ .handler = handler },
+            .mask = std.posix.sigemptyset(),
+            // No SA_RESTART: a blocked read must fail with EINTR so that the
+            // caller reaches its cleanup path.
+            .flags = 0,
+        };
+        std.posix.sigaction(signo, &action, null);
+    }
+
+    pub fn watch(list: []const Sig) void {
+        pending.store(0, .monotonic);
+        for (list) |signo| apply(signo, recordSignal);
+    }
+
+    pub fn unwatch(list: []const Sig) void {
+        for (list) |signo| apply(signo, std.posix.SIG.DFL);
+    }
+
+    /// Deliver signals that arrive while waiting to the child as well, so that
+    /// terminating elev terminates the command it started.
+    pub fn forwardTo(pid: i32) void {
+        forward_pid.store(pid, .monotonic);
+    }
+
+    pub fn taken() ?Sig {
+        const value = pending.swap(0, .monotonic);
+        if (value == 0) return null;
+        // Only ever stored from a delivered signal, so the tag is valid.
+        return @enumFromInt(value);
+    }
+
+    pub fn isStop(signo: Sig) bool {
+        return signo == .TSTP or signo == .TTIN or signo == .TTOU;
+    }
+
+    /// Re-deliver a recorded signal with its default disposition once the caller
+    /// has restored the state it owned. For a stop signal this suspends the
+    /// process and returns after it is resumed.
+    pub fn reraise(signo: Sig) void {
+        apply(signo, std.posix.SIG.DFL);
+        std.posix.raise(signo) catch {};
+    }
+};
+
 pub fn uidFromUnsignedLong(value: c_ulong) ?c.uid_t {
     return std.math.cast(c.uid_t, value);
 }
 
-/// Owned Zig equivalent of C's `struct context`. `target_user` and `command`
-/// borrow the command-line storage; all passwd/group results are copied.
+/// Owned Zig equivalent of C's `struct context`. `target_user` borrows the
+/// command-line storage; the command vector, the resolved command path, and all
+/// passwd/group results are copied.
 pub const Context = struct {
     user: []const u8,
     uid: c.uid_t = 0,
@@ -80,7 +397,12 @@ pub const Context = struct {
     target_name: [:0]const u8,
     target_home: []const u8 = "/",
     target_shell: []const u8 = "/bin/sh",
+    /// Argument vector whose first element is the resolved absolute path.
     command: []const []const u8,
+    /// Identity of the resolved command, when it names a regular file.
+    command_id: ?FileId = null,
+    owned_command: []const []const u8 = &.{},
+    owned_command_path: []const u8 = &.{},
 
     pub fn init(allocator: std.mem.Allocator, target_user: []const u8, command: []const []const u8) ContextError!Context {
         const current = c.getpwuid(c.getuid()) orelse return error.CurrentUserLookupFailed;
@@ -96,6 +418,22 @@ pub const Context = struct {
             .command = command,
         };
         errdefer allocator.free(result.user);
+
+        if (command.len != 0) {
+            const storage = try allocator.alloc([]const u8, command.len);
+            errdefer allocator.free(storage);
+            @memcpy(storage, command);
+            const resolved = try resolveCommandPath(allocator, command[0]);
+            storage[0] = resolved;
+            result.owned_command = storage;
+            result.owned_command_path = resolved;
+            result.command = storage;
+            result.command_id = fileId(resolved);
+        }
+        errdefer {
+            allocator.free(result.owned_command_path);
+            allocator.free(result.owned_command);
+        }
 
         const count = c.getgroups(0, null);
         if (count == -1) return error.GroupsLookupFailed;
@@ -140,6 +478,8 @@ pub const Context = struct {
         allocator.free(self.target_name);
         allocator.free(self.target_home);
         allocator.free(self.target_shell);
+        allocator.free(self.owned_command_path);
+        allocator.free(self.owned_command);
     }
 };
 
@@ -149,4 +489,72 @@ test "numeric UIDs are checked before conversion to uid_t" {
     try std.testing.expectEqual(uid_max, uidFromUnsignedLong(@intCast(uid_max)).?);
     if (@bitSizeOf(c_ulong) > @bitSizeOf(c.uid_t))
         try std.testing.expect(uidFromUnsignedLong(@as(c_ulong, @intCast(uid_max)) + 1) == null);
+}
+
+test "absolute paths are canonicalized textually" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct { input: []const u8, want: []const u8 }{
+        .{ .input = "/usr/bin/rm", .want = "/usr/bin/rm" },
+        .{ .input = "/usr/bin//rm", .want = "/usr/bin/rm" },
+        .{ .input = "/./usr/bin/rm", .want = "/usr/bin/rm" },
+        .{ .input = "/usr/bin/../bin/rm", .want = "/usr/bin/rm" },
+        .{ .input = "//usr/./local/../bin/rm", .want = "/usr/bin/rm" },
+        .{ .input = "/..", .want = "/" },
+        .{ .input = "/", .want = "/" },
+    };
+    for (cases) |case| {
+        const got = try canonicalizeAbsolute(allocator, case.input);
+        defer allocator.free(got);
+        try std.testing.expectEqualStrings(case.want, got);
+    }
+}
+
+test "bare command names resolve through the secure PATH" {
+    const allocator = std.testing.allocator;
+    const resolved = try resolveCommandPath(allocator, "sh");
+    defer allocator.free(resolved);
+    try std.testing.expect(resolved.len != 0);
+    try std.testing.expectEqual(@as(u8, '/'), resolved[0]);
+    try std.testing.expect(std.mem.endsWith(u8, resolved, "/sh"));
+
+    const missing = try resolveCommandPath(allocator, "elev-no-such-command");
+    defer allocator.free(missing);
+    try std.testing.expectEqualStrings("elev-no-such-command", missing);
+}
+
+test "equivalent spellings of one file share an identity" {
+    const direct = fileId("/usr/bin/env") orelse return error.SkipZigTest;
+    const spelled = fileId("/usr/bin/../bin/env") orelse return error.SkipZigTest;
+    try std.testing.expect(direct.eql(spelled));
+    if (fileId("/usr/bin")) |_| return error.TestUnexpectedResult;
+}
+
+test "audit messages escape caller controlled bytes" {
+    var storage: [64]u8 = undefined;
+    var out = audit.Builder{ .buf = &storage };
+    out.plain("denied: user=");
+    out.quoted("al\nice\"");
+    try std.testing.expectEqualStrings("denied: user=\"al\\x0aice\\x22\"", out.finish());
+}
+
+test "audit messages are truncated with a marker instead of overflowing" {
+    var storage: [16]u8 = undefined;
+    var out = audit.Builder{ .buf = &storage };
+    out.plain("0123456789abcdefghij");
+    const message = out.finish();
+    try std.testing.expect(out.truncated);
+    try std.testing.expect(message.len < storage.len);
+    try std.testing.expect(std.mem.endsWith(u8, message, "..."));
+}
+
+test "watched signals are recorded instead of terminating the process" {
+    signals.watch(&signals.on_prompt);
+    defer signals.unwatch(&signals.on_prompt);
+    try std.testing.expect(signals.taken() == null);
+    try std.posix.raise(.INT);
+    const received = signals.taken() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(signals.Sig.INT, received);
+    try std.testing.expect(signals.taken() == null);
+    try std.testing.expect(signals.isStop(.TSTP));
+    try std.testing.expect(!signals.isStop(received));
 }

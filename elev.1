@@ -15,13 +15,17 @@ By default, the command is executed as the superuser (root).
 The execution environment is strictly sanitized for security. All environment
 variables are cleared by default. \fBTERM\fR is preserved automatically when it
 exists, and additional locale-related variables may only be preserved when
-explicitly allowed by policy.
+explicitly allowed by policy. A preserved value must be printable ASCII without
+\fB/\fR or \fB%\fR, otherwise the variable is dropped.
 The \fBPATH\fR variable is reset to a safe default value:
 .IP
 /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 .PP
+The file-creation mask of the command is the caller's own mask tightened to at
+least \fB022\fR, or exactly the value a matching rule states with \fBumask=\fR.
+.PP
 Users may be required to authenticate themselves via PAM before the command is
-executed, depending on the policy. Authentication can be cached using the 
+executed, depending on the policy. Authentication can be cached using the
 \fBpersist\fR option (see \fBelev\fR(5)).
 Persistence is only reused for invocations attached to a real TTY; non-TTY
 invocations always require fresh authentication.
@@ -29,8 +33,12 @@ Cached authentication is scoped to the target user, matched rule, and command
 line.
 .PP
 Commands may be invoked either as explicit paths or as bare command names.
-Bare command names are resolved only through \fBelev\fR's fixed secure
-\fBPATH\fR.
+A bare command name is resolved through \fBelev\fR's fixed secure \fBPATH\fR, and
+a path is folded to its canonical form, before the policy decision is made; the
+resolved absolute path is the one that is matched, logged, and executed.
+.PP
+Successful and refused invocations are recorded through \fBsyslog\fR(3) in the
+\fBauthpriv\fR facility, including the terminal and the full argument vector.
 .PP
 \fBelev\fR is designed to stay portable across Linux, FreeBSD, NetBSD, and
 OpenBSD. macOS can also work, but may require a locally tailored PAM policy.

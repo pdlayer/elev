@@ -13,9 +13,9 @@ const c = @cImport({
     @cInclude("stdio.h");
     @cInclude("stdlib.h");
     @cInclude("string.h");
+    @cInclude("sys/stat.h");
     @cInclude("sys/types.h");
     @cInclude("sys/wait.h");
-    @cInclude("syslog.h");
     @cInclude("termios.h");
     @cInclude("unistd.h");
 });
@@ -43,10 +43,14 @@ const Terminal = struct {
         self.saved = true;
     }
 
-    fn restore(self: *Terminal) void {
+    fn restore(self: *Terminal, context: *const common.Context) void {
         if (!self.saved) return;
-        std.posix.tcsetattr(self.fd, .NOW, self.state) catch
-            c.syslog(c.LOG_WARNING, "failed to restore terminal state: %s", c.strerror(errnoPtr().*));
+        std.posix.tcsetattr(self.fd, .NOW, self.state) catch common.audit.record(.{
+            .kind = "terminal restore failed",
+            .user = context.user,
+            .target = context.target_name,
+            .detail = std.mem.span(c.strerror(errnoPtr().*)),
+        });
         if (self.fd != c.STDIN_FILENO) _ = c.close(self.fd);
         self.saved = false;
     }
@@ -58,9 +62,27 @@ fn pipeCloexec() ![2]c_int {
     return fds;
 }
 
-fn saveEnv(name: [*:0]const u8, slot: *?[*:0]u8, saved_errno: *c_int) bool {
+/// How much of a caller-supplied value elev is willing to forward.
+const ValuePolicy = enum {
+    /// Inherited through keepenv or PAM: reaches locale and terminfo lookups.
+    inherited,
+    /// Copied because policy explicitly asked for this variable.
+    requested,
+};
+
+fn acceptableValue(policy: ValuePolicy, value: []const u8) bool {
+    return switch (policy) {
+        .inherited => util.isSafeKeepenvValue(value),
+        .requested => util.isSafeSetenvValue(value),
+    };
+}
+
+/// Snapshot one variable from the caller's environment. A value that fails
+/// validation is treated as if the variable were unset rather than passed on.
+fn saveEnv(name: [*:0]const u8, slot: *?[*:0]u8, policy: ValuePolicy, saved_errno: *c_int) bool {
     slot.* = null;
     const value = c.getenv(name) orelse return true;
+    if (!acceptableValue(policy, std.mem.span(value))) return true;
     slot.* = c.strdup(value);
     if (slot.* != null) return true;
     saved_errno.* = c.ENOMEM;
@@ -95,33 +117,25 @@ fn clearEnvironment() bool {
 
 fn applyPamEnv(env: *const std.process.Environ.Map, saved_errno: *c_int) bool {
     for (env.keys(), env.values()) |name_slice, value_slice| {
-        if (name_slice.len == 0 or name_slice.len >= 256 or !util.isSafeKeepenvName(name_slice)) continue;
-        var name: [256]u8 = undefined;
-        @memcpy(name[0..name_slice.len], name_slice);
-        name[name_slice.len] = 0;
+        if (name_slice.len == 0 or name_slice.len > util.max_env_name_len) continue;
+        if (!util.isSafeKeepenvName(name_slice)) continue;
+        if (!util.isSafeKeepenvValue(value_slice)) continue;
+        const name = std.heap.c_allocator.dupeZ(u8, name_slice) catch {
+            saved_errno.* = c.ENOMEM;
+            return false;
+        };
+        defer std.heap.c_allocator.free(name);
         const value = std.heap.c_allocator.dupeZ(u8, value_slice) catch {
             saved_errno.* = c.ENOMEM;
             return false;
         };
         defer std.heap.c_allocator.free(value);
-        if (!safeSetenv(@ptrCast(&name), value.ptr)) {
+        if (!safeSetenv(name.ptr, value.ptr)) {
             saved_errno.* = errnoPtr().*;
             return false;
         }
     }
     return true;
-}
-
-fn applySetenvMap(rule: *const common.Rule, caller: *const std.process.Environ.Map, target: *std.process.Environ.Map) !void {
-    for (rule.setenv[0..rule.setenv_count]) |item_opt| {
-        const item = item_opt.?;
-        switch (item.action) {
-            .copy => if (caller.get(item.name)) |value| try target.put(item.name, value) else target.remove(item.name),
-            .remove => target.remove(item.name),
-            .literal => try target.put(item.name, item.value.?),
-            .copy_from => if (caller.get(item.value.?)) |value| try target.put(item.name, value) else target.remove(item.name),
-        }
-    }
 }
 
 fn applySetenv(rule: *const common.Rule, values: *const [common.max_setenv]?[*:0]u8, saved_errno: *c_int) bool {
@@ -175,15 +189,16 @@ fn secureEnv(rule: *const common.Rule, context: *const common.Context, env: *con
         if (!ok and saved_errno != 0) errnoPtr().* = saved_errno;
     }
 
+    const allocator = std.heap.c_allocator;
     for (rule.keepenv[0..rule.keepenv_count], 0..) |item, i| {
-        const name = item.?;
-        var buf: [256]u8 = undefined;
-        if (name.len >= buf.len) unreachable;
-        @memcpy(buf[0..name.len], name);
-        buf[name.len] = 0;
-        if (!saveEnv(@ptrCast(&buf), &keep[i], &saved_errno)) return false;
+        const name = allocator.dupeZ(u8, item.?) catch {
+            saved_errno = c.ENOMEM;
+            return false;
+        };
+        defer allocator.free(name);
+        if (!saveEnv(name.ptr, &keep[i], .inherited, &saved_errno)) return false;
     }
-    if (!saveEnv("TERM", &term, &saved_errno)) return false;
+    if (!saveEnv("TERM", &term, .inherited, &saved_errno)) return false;
     for (rule.setenv[0..rule.setenv_count], 0..) |item_opt, i| {
         const item = item_opt.?;
         const source = switch (item.action) {
@@ -191,12 +206,12 @@ fn secureEnv(rule: *const common.Rule, context: *const common.Context, env: *con
             .copy_from => item.value.?,
             .remove, .literal => continue,
         };
-        const source_z = std.heap.c_allocator.dupeZ(u8, source) catch {
+        const source_z = allocator.dupeZ(u8, source) catch {
             saved_errno = c.ENOMEM;
             return false;
         };
-        defer std.heap.c_allocator.free(source_z);
-        if (!saveEnv(source_z.ptr, &setenv_values[i], &saved_errno)) return false;
+        defer allocator.free(source_z);
+        if (!saveEnv(source_z.ptr, &setenv_values[i], .requested, &saved_errno)) return false;
     }
     if (!clearEnvironment()) {
         saved_errno = errnoPtr().*;
@@ -211,31 +226,34 @@ fn secureEnv(rule: *const common.Rule, context: *const common.Context, env: *con
         return false;
     };
     for (rule.keepenv[0..rule.keepenv_count], 0..) |item, i| if (keep[i]) |value| {
-        const name = item.?;
-        var buf: [256]u8 = undefined;
-        @memcpy(buf[0..name.len], name);
-        buf[name.len] = 0;
-        if (!safeSetenv(@ptrCast(&buf), value)) {
+        const name = allocator.dupeZ(u8, item.?) catch {
+            saved_errno = c.ENOMEM;
+            return false;
+        };
+        defer allocator.free(name);
+        if (!safeSetenv(name.ptr, value)) {
             saved_errno = errnoPtr().*;
             return false;
         }
     };
     if (!applyPamEnv(env, &saved_errno)) return false;
 
-    var target_name: [256]u8 = undefined;
-    var target_home: [4096]u8 = undefined;
-    var target_shell: [4096]u8 = undefined;
-    if (context.target_name.len >= target_name.len or context.target_home.len >= target_home.len or context.target_shell.len >= target_shell.len) unreachable;
-    @memcpy(target_name[0..context.target_name.len], context.target_name);
-    target_name[context.target_name.len] = 0;
-    @memcpy(target_home[0..context.target_home.len], context.target_home);
-    target_home[context.target_home.len] = 0;
-    const shell = if (context.target_shell.len != 0) context.target_shell else "/bin/sh";
-    @memcpy(target_shell[0..shell.len], shell);
-    target_shell[shell.len] = 0;
-    if (!safeSetenv("HOME", @ptrCast(&target_home)) or !safeSetenv("USER", @ptrCast(&target_name)) or !safeSetenv("LOGNAME", @ptrCast(&target_name)) or !safeSetenv("SHELL", @ptrCast(&target_shell))) {
-        saved_errno = errnoPtr().*;
-        return false;
+    const identity = [_]struct { name: [*:0]const u8, value: []const u8 }{
+        .{ .name = "HOME", .value = context.target_home },
+        .{ .name = "USER", .value = context.target_name },
+        .{ .name = "LOGNAME", .value = context.target_name },
+        .{ .name = "SHELL", .value = if (context.target_shell.len != 0) context.target_shell else "/bin/sh" },
+    };
+    for (identity) |entry| {
+        const value = allocator.dupeZ(u8, entry.value) catch {
+            saved_errno = c.ENOMEM;
+            return false;
+        };
+        defer allocator.free(value);
+        if (!safeSetenv(entry.name, value.ptr)) {
+            saved_errno = errnoPtr().*;
+            return false;
+        }
     }
     if (!applySetenv(rule, &setenv_values, &saved_errno)) return false;
     ok = true;
@@ -275,31 +293,197 @@ fn childFail(fds: *[2]c_int, err: c_int, message: [*:0]const u8) noreturn {
     childDie(message, err);
 }
 
-fn closeFdsExcept(keep: c_int) void {
+fn hashFd(fd: c_int) ![32]u8 {
+    if (c.lseek(fd, 0, c.SEEK_SET) == -1) return error.SeekFailed;
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    var buffer: [8192]u8 = undefined;
+    while (true) {
+        const count = try std.posix.read(fd, &buffer);
+        if (count == 0) break;
+        hasher.update(buffer[0..count]);
+    }
+    var digest: [32]u8 = undefined;
+    hasher.final(&digest);
+    if (c.lseek(fd, 0, c.SEEK_SET) == -1) return error.SeekFailed;
+    return digest;
+}
+
+fn digestEqual(a: [32]u8, b: [32]u8) bool {
+    var difference: u8 = 0;
+    for (a, b) |x, y| difference |= x ^ y;
+    return difference == 0;
+}
+
+fn isScriptFd(fd: c_int) !bool {
+    var magic: [2]u8 = undefined;
+    if (c.lseek(fd, 0, c.SEEK_SET) == -1) return error.SeekFailed;
+    const count = try std.posix.read(fd, &magic);
+    if (c.lseek(fd, 0, c.SEEK_SET) == -1) return error.SeekFailed;
+    return count == magic.len and magic[0] == '#' and magic[1] == '!';
+}
+
+/// Ownership requirements for a digest-pinned executable. Only relaxed by the
+/// unit tests, which cannot create a root-owned file.
+const DigestPolicy = struct { require_root_owner: bool = true };
+
+fn verifyDigestFd(fd: c_int, expected: [32]u8, policy: DigestPolicy) !void {
+    var st: c.struct_stat = undefined;
+    if (c.fstat(fd, &st) != 0) return error.StatFailed;
+    if ((st.st_mode & c.S_IFMT) != c.S_IFREG) return error.NotRegularFile;
+    // The digest is taken from this descriptor and the very same descriptor is
+    // executed, so the pathname cannot be swapped in between. The bytes behind
+    // it still could be rewritten in place, so a digest is only trusted for a
+    // file that nobody but root can modify.
+    if (policy.require_root_owner) {
+        if (st.st_uid != 0) return error.NotOwnedByRoot;
+        if ((st.st_mode & (c.S_IWGRP | c.S_IWOTH)) != 0) return error.WritableByOthers;
+    }
+    if (try isScriptFd(fd)) return error.ScriptUnsupported;
+    const actual = try hashFd(fd);
+    if (!digestEqual(actual, expected)) return error.DigestMismatch;
+}
+
+fn openDigestCommand(command: [*:0]const u8, expected: [32]u8) !c_int {
+    const fd = std.posix.openat(std.posix.AT.FDCWD, std.mem.span(command), .{ .CLOEXEC = true, .NOFOLLOW = true }, 0) catch return error.OpenFailed;
+    errdefer _ = c.close(fd);
+    try verifyDigestFd(fd, expected, .{});
+    return fd;
+}
+
+fn closeSpan(first: i64, last: i64) void {
+    if (first > last) return;
+    if (builtin.target.os.tag == .linux) {
+        const rc = std.os.linux.close_range(@intCast(first), @intCast(last), .{ .UNSHARE = false, .CLOEXEC = false });
+        if (std.posix.errno(rc) == .SUCCESS) return;
+    }
+    // Fallback for kernels without close_range(2).
     const limit = std.posix.getrlimit(.NOFILE) catch null;
-    const max: std.posix.rlim_t = if (limit) |value|
-        if (value.cur != std.posix.RLIM.INFINITY) value.cur else 1024
+    const max: i64 = if (limit) |value|
+        if (value.cur != std.posix.RLIM.INFINITY) @intCast(@min(value.cur, std.math.maxInt(i32))) else 4096
     else
-        1024;
-    var fd: std.posix.rlim_t = 3;
-    while (fd < max) : (fd += 1) {
-        if (fd != keep) _ = c.close(@intCast(fd));
+        4096;
+    var fd = first;
+    while (fd <= @min(last, max)) : (fd += 1) _ = c.close(@intCast(fd));
+}
+
+/// Directory holding the command must be root-owned and unwritable by anyone
+/// else, otherwise the pathname could be pointed at a different file after it has
+/// been checked.
+fn verifyTrustedDirectory(command: [*:0]const u8) !void {
+    const path = std.mem.span(command);
+    const slash = std.mem.lastIndexOfScalar(u8, path, '/') orelse return error.NotAbsolutePath;
+    const parent = if (slash == 0) "/" else path[0..slash];
+    const fd = std.posix.openat(std.posix.AT.FDCWD, parent, .{ .DIRECTORY = true, .CLOEXEC = true }, 0) catch return error.OpenFailed;
+    defer _ = c.close(fd);
+    var st: c.struct_stat = undefined;
+    if (c.fstat(fd, &st) != 0) return error.StatFailed;
+    if (st.st_uid != 0) return error.DirectoryNotOwnedByRoot;
+    if ((st.st_mode & (c.S_IWGRP | c.S_IWOTH)) != 0) return error.DirectoryWritableByOthers;
+}
+
+/// Verify that only root can change the command, and return a descriptor for it
+/// when that descriptor can be executed directly. Returns -1 when the checks
+/// passed but the command has to be executed by pathname, which is the case for
+/// shebang scripts and on systems without descriptor execution.
+fn openTrustedCommand(command: [*:0]const u8) !c_int {
+    try verifyTrustedDirectory(command);
+    const fd = std.posix.openat(std.posix.AT.FDCWD, std.mem.span(command), .{ .CLOEXEC = true }, 0) catch return error.OpenFailed;
+    var keep = false;
+    defer if (!keep) {
+        _ = c.close(fd);
+    };
+    var st: c.struct_stat = undefined;
+    if (c.fstat(fd, &st) != 0) return error.StatFailed;
+    if ((st.st_mode & c.S_IFMT) != c.S_IFREG) return error.NotRegularFile;
+    if (st.st_uid != 0) return error.NotOwnedByRoot;
+    if ((st.st_mode & (c.S_IWGRP | c.S_IWOTH)) != 0) return error.WritableByOthers;
+    if (builtin.target.os.tag != .linux) return -1;
+    // An interpreter cannot reopen a close-on-exec descriptor, so a script is
+    // executed by pathname; the checks above still apply to it.
+    if (try isScriptFd(fd)) return -1;
+    keep = true;
+    return fd;
+}
+
+/// Descriptor the command should be executed from, or -1 for pathname execution.
+fn resolveExecFd(rule: *const common.Rule, command: [*:0]const u8) !c_int {
+    if (rule.digest) |expected| {
+        if (rule.safeowner) try verifyTrustedDirectory(command);
+        return try openDigestCommand(command, expected);
+    }
+    if (rule.safeowner) return try openTrustedCommand(command);
+    return -1;
+}
+
+/// Policy may state the command's file-creation mask exactly. Otherwise the
+/// caller's mask is kept, but forced to at least the default floor so that a
+/// privileged command cannot be made to create group- or world-writable files.
+fn effectiveUmask(configured: ?u16, caller: u16) u16 {
+    return if (configured) |value| value else caller | common.default_umask_floor;
+}
+
+const FdSpan = struct { first: i64, last: i64 };
+
+/// Descriptor ranges to close, skipping the ones elev still needs. Kept separate
+/// from the closing itself so the arithmetic can be tested without closing the
+/// test runner's own descriptors.
+fn inheritedSpans(keep_first: c_int, keep_second: c_int) [3]?FdSpan {
+    var keep = [_]c_int{ keep_first, keep_second };
+    if (keep[0] > keep[1]) std.mem.swap(c_int, &keep[0], &keep[1]);
+    var spans = [_]?FdSpan{ null, null, null };
+    var count: usize = 0;
+    var first: i64 = 3;
+    for (keep) |fd| {
+        if (fd < 3) continue;
+        if (fd > first) {
+            spans[count] = .{ .first = first, .last = @as(i64, fd) - 1 };
+            count += 1;
+        }
+        first = @as(i64, fd) + 1;
+    }
+    spans[count] = .{ .first = first, .last = std.math.maxInt(i32) };
+    return spans;
+}
+
+/// Close every descriptor the caller may have left open, keeping only the two
+/// elev still needs. Descriptors 0, 1 and 2 are preserved; startup guarantees
+/// they are open.
+fn closeInheritedFds(keep_first: c_int, keep_second: c_int) void {
+    for (inheritedSpans(keep_first, keep_second)) |span_opt| {
+        if (span_opt) |span| closeSpan(span.first, span.last);
     }
 }
 
 fn runChild(context: *const common.Context, rule: *const common.Rule, env: *const std.process.Environ.Map, fds: *[2]c_int, argv: [*c][*c]u8, target_name: [*:0]const u8) noreturn {
     _ = c.close(fds[0]);
+    const command: [*:0]const u8 = @ptrCast(argv[0]);
+    const exec_fd = resolveExecFd(rule, command) catch |err| {
+        writeExecStatus(fds[1], 126);
+        _ = dprintf(c.STDERR_FILENO, "elev: command verification failed: %s\n", @errorName(err).ptr);
+        c._exit(1);
+    };
     if (c.initgroups(target_name, context.target_gid) != 0) childFail(fds, errnoPtr().*, "initgroups");
     if (c.setgid(context.target_gid) != 0) childFail(fds, errnoPtr().*, "setgid");
     if (c.setuid(context.target_uid) != 0) childFail(fds, errnoPtr().*, "setuid");
+    const caller_umask: u16 = @truncate(c.umask(0o077));
+    _ = c.umask(@intCast(effectiveUmask(rule.umask, caller_umask)));
     if (!secureEnv(rule, context, env)) childFail(fds, errnoPtr().*, "secure_env");
-    closeFdsExcept(fds[1]);
-    const command: [*:0]const u8 = @ptrCast(argv[0]);
-    const rc = if (std.mem.indexOfScalar(u8, std.mem.span(command), '/') != null)
-        c.execve(command, argv, environ)
-    else
-        c.execvpe(command, argv, environ);
-    _ = rc;
+    closeInheritedFds(fds[1], exec_fd);
+    if (exec_fd >= 0) {
+        if (builtin.target.os.tag == .linux) {
+            const linux_argv: [*:null]const ?[*:0]const u8 = @ptrCast(argv);
+            const linux_env: [*:null]const ?[*:0]const u8 = @ptrCast(environ);
+            _ = std.os.linux.execveat(exec_fd, "", linux_argv, linux_env, .{ .SYMLINK_NOFOLLOW = false, .EMPTY_PATH = true });
+        } else {
+            writeExecStatus(fds[1], 126);
+            _ = dprintf(c.STDERR_FILENO, "elev: descriptor execution is unsupported on this operating system\n");
+            c._exit(1);
+        }
+    } else if (std.mem.indexOfScalar(u8, std.mem.span(command), '/') != null) {
+        _ = c.execve(command, argv, environ);
+    } else {
+        _ = c.execvpe(command, argv, environ);
+    }
     const err = errnoPtr().*;
     const status: u8 = if (err == c.ENOENT or err == c.ENOTDIR) 127 else if (err == c.EACCES or err == c.EPERM or err == c.EISDIR) 126 else 125;
     writeExecStatus(fds[1], status);
@@ -313,12 +497,13 @@ fn waitStatus(status: u32) c_int {
     return 1;
 }
 
-fn waitChild(pid: c.pid_t) c_int {
+fn waitChild(pid: c.pid_t) ?c_int {
     var status: c_int = undefined;
     while (c.waitpid(pid, &status, 0) == -1) {
+        // A recorded signal interrupts the wait; keep waiting so that the
+        // terminal is restored only after the command is gone.
         if (errnoPtr().* == c.EINTR) continue;
-        _ = dprintf(c.STDERR_FILENO, "elev: waitpid failed\n");
-        c.exit(1);
+        return null;
     }
     return waitStatus(@bitCast(status));
 }
@@ -345,8 +530,9 @@ pub fn run(io: std.Io, allocator: std.mem.Allocator, context: *const common.Cont
     argv.append(allocator, null) catch return error.OutOfMemory;
     const target_name = allocator.dupeZ(u8, context.target_name) catch return error.OutOfMemory;
     defer allocator.free(target_name);
-    const user = allocator.dupeZ(u8, context.user) catch return error.OutOfMemory;
-    defer allocator.free(user);
+
+    var tty_buf: [common.max_path]u8 = undefined;
+    const tty = common.audit.ttyName(&tty_buf);
 
     var env = pam.pamEnvMap(session) catch return error.OutOfMemory;
     defer env.deinit();
@@ -354,31 +540,118 @@ pub fn run(io: std.Io, allocator: std.mem.Allocator, context: *const common.Cont
     terminal.save(io);
     var fds = pipeCloexec() catch {
         session.deinit();
-        terminal.restore();
+        terminal.restore(context);
         return error.PipeFailed;
     };
+    // From here until the command has been reaped, a terminating signal must not
+    // kill elev outright: the terminal state and the PAM session belong to it.
+    common.signals.watch(&common.signals.on_wait);
     const pid = c.fork();
     if (pid == -1) {
+        common.signals.unwatch(&common.signals.on_wait);
         _ = c.close(fds[0]);
         _ = c.close(fds[1]);
         session.deinit();
-        terminal.restore();
+        terminal.restore(context);
         return error.ForkFailed;
     }
     if (pid == 0) runChild(context, rule, &env, &fds, argv.items.ptr, target_name.ptr);
+    common.signals.forwardTo(@intCast(pid));
 
     _ = c.close(fds[1]);
     switch (readExecStatus(fds[0])) {
-        .succeeded => if (shouldLogSuccess(rule))
-            c.syslog(c.LOG_INFO, "started: %s as %s: %s", user.ptr, target_name.ptr, argv.items[0]),
-        .failed => |exec_status| c.syslog(c.LOG_WARNING, "start failed: %s as %s: %s: status %u", user.ptr, target_name.ptr, argv.items[0], @as(c_uint, exec_status)),
-        .protocol_failure => c.syslog(c.LOG_WARNING, "start status pipe failed: %s as %s: %s", user.ptr, target_name.ptr, argv.items[0]),
+        .succeeded => if (shouldLogSuccess(rule)) common.audit.record(.{
+            .priority = .info,
+            .kind = "started",
+            .user = context.user,
+            .target = context.target_name,
+            .tty = tty,
+            .command = context.command,
+        }),
+        .failed => |exec_status| {
+            var detail_buf: [32]u8 = undefined;
+            common.audit.record(.{
+                .kind = "start failed",
+                .user = context.user,
+                .target = context.target_name,
+                .tty = tty,
+                .command = context.command,
+                .detail = std.fmt.bufPrint(&detail_buf, "exec status {d}", .{exec_status}) catch "exec failed",
+            });
+        },
+        .protocol_failure => common.audit.record(.{
+            .kind = "start status pipe failed",
+            .user = context.user,
+            .target = context.target_name,
+            .tty = tty,
+            .command = context.command,
+        }),
     }
     _ = c.close(fds[0]);
-    const status = waitChild(pid);
-    terminal.restore();
+    const status = waitChild(pid) orelse wait_failed: {
+        common.audit.record(.{
+            .kind = "wait failed",
+            .user = context.user,
+            .target = context.target_name,
+            .tty = tty,
+            .command = context.command,
+            .detail = std.mem.span(c.strerror(errnoPtr().*)),
+        });
+        break :wait_failed 1;
+    };
+    common.signals.forwardTo(0);
+    common.signals.unwatch(&common.signals.on_wait);
+    terminal.restore(context);
     session.deinit();
     return status;
+}
+
+fn writeAllFd(fd: c_int, bytes: []const u8) !void {
+    var written: usize = 0;
+    while (written < bytes.len) {
+        const n = c.write(fd, bytes[written..].ptr, bytes.len - written);
+        if (n < 0) return error.WriteFailed;
+        if (n == 0) return error.WriteFailed;
+        written += @intCast(n);
+    }
+}
+
+test "digest verification hashes an opened descriptor and rejects scripts" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const allocator = std.testing.allocator;
+    const path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/command", .{tmp.sub_path});
+    defer allocator.free(path);
+    const path_z = try allocator.dupeZ(u8, path);
+    defer allocator.free(path_z);
+    const fd = try std.posix.openat(std.posix.AT.FDCWD, path, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .CLOEXEC = true }, 0o700);
+    defer _ = c.close(fd);
+    try writeAllFd(fd, "binary contents");
+    const expected = try hashFd(fd);
+    const relaxed = DigestPolicy{ .require_root_owner = false };
+    try verifyDigestFd(fd, expected, relaxed);
+    var wrong = expected;
+    wrong[0] ^= 1;
+    try std.testing.expectError(error.DigestMismatch, verifyDigestFd(fd, wrong, relaxed));
+
+    // A file the caller can rewrite in place is never trusted, whatever it hashes
+    // to: the bytes could change between the digest and the exec.
+    try std.testing.expectError(error.NotOwnedByRoot, verifyDigestFd(fd, expected, .{}));
+    try std.testing.expectError(error.NotOwnedByRoot, openDigestCommand(path_z.ptr, expected));
+
+    if (c.ftruncate(fd, 0) != 0 or c.lseek(fd, 0, c.SEEK_SET) == -1) return error.TestUnexpectedResult;
+    try writeAllFd(fd, "#!/bin/sh\nexit 0\n");
+    const script_digest = try hashFd(fd);
+    try std.testing.expectError(error.ScriptUnsupported, verifyDigestFd(fd, script_digest, relaxed));
+}
+
+test "a root owned system binary satisfies the digest ownership policy" {
+    const fd = std.posix.openat(std.posix.AT.FDCWD, "/usr/bin/env", .{ .CLOEXEC = true, .NOFOLLOW = true }, 0) catch return error.SkipZigTest;
+    defer _ = c.close(fd);
+    var st: c.struct_stat = undefined;
+    if (c.fstat(fd, &st) != 0 or st.st_uid != 0) return error.SkipZigTest;
+    const digest = try hashFd(fd);
+    try verifyDigestFd(fd, digest, .{});
 }
 
 test "nolog suppresses only the successful execution audit" {
@@ -392,6 +665,70 @@ test "nolog suppresses only the successful execution audit" {
 test "path component detection" {
     try std.testing.expect(std.mem.indexOfScalar(u8, "/bin/id", '/') != null);
     try std.testing.expect(std.mem.indexOfScalar(u8, "id", '/') == null);
+}
+
+test "descriptor spans cover everything except the kept descriptors" {
+    const two = inheritedSpans(5, 7);
+    try std.testing.expectEqual(@as(i64, 3), two[0].?.first);
+    try std.testing.expectEqual(@as(i64, 4), two[0].?.last);
+    try std.testing.expectEqual(@as(i64, 6), two[1].?.first);
+    try std.testing.expectEqual(@as(i64, 6), two[1].?.last);
+    try std.testing.expectEqual(@as(i64, 8), two[2].?.first);
+    try std.testing.expectEqual(@as(i64, std.math.maxInt(i32)), two[2].?.last);
+
+    const adjacent = inheritedSpans(3, 4);
+    try std.testing.expectEqual(@as(i64, 5), adjacent[0].?.first);
+    try std.testing.expect(adjacent[1] == null);
+
+    const single = inheritedSpans(9, -1);
+    try std.testing.expectEqual(@as(i64, 3), single[0].?.first);
+    try std.testing.expectEqual(@as(i64, 8), single[0].?.last);
+    try std.testing.expectEqual(@as(i64, 10), single[1].?.first);
+    try std.testing.expect(single[2] == null);
+}
+
+test "inherited values are filtered more strictly than requested ones" {
+    try std.testing.expect(acceptableValue(.inherited, "xterm"));
+    try std.testing.expect(!acceptableValue(.inherited, "/tmp/evil"));
+    try std.testing.expect(acceptableValue(.requested, "/tmp/dir:/other"));
+    try std.testing.expect(!acceptableValue(.requested, "line\nbreak"));
+}
+
+test "the command umask never loosens the default floor" {
+    // No policy value: the caller's mask is honoured but never below the floor.
+    try std.testing.expectEqual(@as(u16, 0o022), effectiveUmask(null, 0o000));
+    try std.testing.expectEqual(@as(u16, 0o022), effectiveUmask(null, 0o022));
+    try std.testing.expectEqual(@as(u16, 0o077), effectiveUmask(null, 0o077));
+    try std.testing.expectEqual(@as(u16, 0o023), effectiveUmask(null, 0o001));
+    // An explicit policy value is authoritative in both directions.
+    try std.testing.expectEqual(@as(u16, 0o002), effectiveUmask(0o002, 0o077));
+    try std.testing.expectEqual(@as(u16, 0o077), effectiveUmask(0o077, 0o000));
+}
+
+test "safeowner accepts a root owned command and refuses a caller owned path" {
+    const trusted = openTrustedCommand("/usr/bin/env") catch return error.SkipZigTest;
+    if (trusted >= 0) _ = c.close(trusted);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const allocator = std.testing.allocator;
+    const path = try std.fmt.allocPrintSentinel(allocator, ".zig-cache/tmp/{s}/command", .{tmp.sub_path}, 0);
+    defer allocator.free(path);
+    const fd = try std.posix.openat(std.posix.AT.FDCWD, path, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .CLOEXEC = true }, 0o700);
+    _ = c.close(fd);
+    // The containing directory belongs to the caller, so the command could be
+    // swapped after any check on the file itself.
+    try std.testing.expectError(error.DirectoryNotOwnedByRoot, openTrustedCommand(path.ptr));
+    try std.testing.expectError(error.DirectoryNotOwnedByRoot, verifyTrustedDirectory(path.ptr));
+    try std.testing.expectError(error.NotAbsolutePath, verifyTrustedDirectory("bare-name"));
+}
+
+test "safeowner and digest are resolved from the rule" {
+    var rule = common.Rule{ .rule_type = .permit, .who = @constCast("alice"), .as_user = @constCast("root") };
+    try std.testing.expectEqual(@as(c_int, -1), try resolveExecFd(&rule, "/usr/bin/env"));
+    rule.safeowner = true;
+    const fd = resolveExecFd(&rule, "/usr/bin/env") catch return error.SkipZigTest;
+    if (fd >= 0) _ = c.close(fd);
 }
 
 test "exec status pipe distinguishes EOF, full status, and success" {
@@ -413,32 +750,44 @@ test "wait status preserves exits and signals" {
 }
 
 test "setenv is a final overlay over defaults and keepenv using caller snapshot" {
-    const allocator = std.testing.allocator;
-    var caller = std.process.Environ.Map.init(allocator);
-    defer caller.deinit();
-    try caller.put("PATH", "/caller/bin");
-    try caller.put("TERM", "caller-term");
-    try caller.put("SOURCE", "snapshot");
-
-    var target = std.process.Environ.Map.init(allocator);
-    defer target.deinit();
-    try target.put("PATH", common.safe_path);
-    try target.put("TERM", "kept-term");
-    try target.put("HOME", "/root");
-    try target.put("MISSING", "default");
-
     var rule = common.Rule{ .rule_type = .permit, .who = @constCast("root"), .as_user = @constCast("root") };
-    rule.setenv[0] = .{ .name = @constCast("PATH"), .action = .literal, .value = @constCast("/rule/bin") };
-    rule.setenv[1] = .{ .name = @constCast("TERM"), .action = .copy };
-    rule.setenv[2] = .{ .name = @constCast("HOME"), .action = .remove };
-    rule.setenv[3] = .{ .name = @constCast("COPIED"), .action = .copy_from, .value = @constCast("SOURCE") };
-    rule.setenv[4] = .{ .name = @constCast("MISSING"), .action = .copy_from, .value = @constCast("ABSENT") };
+    rule.setenv[0] = .{ .name = @constCast("ELEV_TEST_LITERAL"), .action = .literal, .value = @constCast("literal") };
+    rule.setenv[1] = .{ .name = @constCast("ELEV_TEST_COPY"), .action = .copy };
+    rule.setenv[2] = .{ .name = @constCast("ELEV_TEST_GONE"), .action = .remove };
+    rule.setenv[3] = .{ .name = @constCast("ELEV_TEST_FROM"), .action = .copy_from, .value = @constCast("ELEV_TEST_SOURCE") };
+    rule.setenv[4] = .{ .name = @constCast("ELEV_TEST_ABSENT"), .action = .copy_from, .value = @constCast("ELEV_TEST_MISSING") };
     rule.setenv_count = 5;
 
-    try applySetenvMap(&rule, &caller, &target);
-    try std.testing.expectEqualStrings("/rule/bin", target.get("PATH").?);
-    try std.testing.expectEqualStrings("caller-term", target.get("TERM").?);
-    try std.testing.expect(target.get("HOME") == null);
-    try std.testing.expectEqualStrings("snapshot", target.get("COPIED").?);
-    try std.testing.expect(target.get("MISSING") == null);
+    var values = [_]?[*:0]u8{null} ** common.max_setenv;
+    values[1] = c.strdup("copied");
+    values[3] = c.strdup("from-source");
+    defer for (&values) |value| if (value) |p| c.free(p);
+
+    const names = [_][*:0]const u8{ "ELEV_TEST_LITERAL", "ELEV_TEST_COPY", "ELEV_TEST_GONE", "ELEV_TEST_FROM", "ELEV_TEST_ABSENT" };
+    defer for (names) |name| {
+        _ = c.unsetenv(name);
+    };
+    if (c.setenv("ELEV_TEST_GONE", "present", 1) != 0) return error.TestUnexpectedResult;
+
+    var saved_errno: c_int = 0;
+    try std.testing.expect(applySetenv(&rule, &values, &saved_errno));
+    try std.testing.expectEqualStrings("literal", std.mem.span(c.getenv("ELEV_TEST_LITERAL").?));
+    try std.testing.expectEqualStrings("copied", std.mem.span(c.getenv("ELEV_TEST_COPY").?));
+    try std.testing.expect(c.getenv("ELEV_TEST_GONE") == null);
+    try std.testing.expectEqualStrings("from-source", std.mem.span(c.getenv("ELEV_TEST_FROM").?));
+    try std.testing.expect(c.getenv("ELEV_TEST_ABSENT") == null);
+}
+
+test "an unsafe inherited value is dropped as if the variable were unset" {
+    const name: [*:0]const u8 = "ELEV_TEST_INHERITED";
+    defer _ = c.unsetenv(name);
+    if (c.setenv(name, "../../tmp/evil", 1) != 0) return error.TestUnexpectedResult;
+    var slot: ?[*:0]u8 = null;
+    var saved_errno: c_int = 0;
+    try std.testing.expect(saveEnv(name, &slot, .inherited, &saved_errno));
+    try std.testing.expect(slot == null);
+    try std.testing.expect(saveEnv(name, &slot, .requested, &saved_errno));
+    const copied = slot orelse return error.TestUnexpectedResult;
+    defer c.free(copied);
+    try std.testing.expectEqualStrings("../../tmp/evil", std.mem.span(copied));
 }
