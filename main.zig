@@ -16,6 +16,7 @@ const Options = struct {
     owned_target_user: ?[]u8 = null,
     reset_timestamp: bool = false,
     reset_all_timestamps: bool = false,
+    non_interactive: bool = false,
     command: []const []const u8 = &.{},
 
     fn deinit(self: *Options, allocator: std.mem.Allocator) void {
@@ -31,10 +32,8 @@ const CliError = error{
     OutOfMemory,
 };
 
-/// A setuid program must never inherit a closed standard descriptor: the next
-/// file it opens would silently become stdin, stdout or stderr, and diagnostics
-/// or a PAM prompt would be written into that file. Fill any gap with /dev/null
-/// before anything else can open a descriptor.
+/// A closed standard descriptor would be taken by the next file elev opens, and
+/// diagnostics or a PAM prompt would be written into that file.
 fn ensureStdFds() bool {
     for ([_]std.posix.fd_t{ 0, 1, 2 }) |fd| {
         if (std.c.fcntl(fd, std.posix.F.GETFD) != -1) continue;
@@ -85,9 +84,8 @@ pub fn main(init: std.process.Init) !void {
         try writeAll(init.io, std.Io.File.stderr(), "elev: getpwuid\n");
         std.process.exit(1);
     };
-    // getpwuid and getpwnam share one static result buffer, so the caller's name
-    // has to be copied before the target user, the groups, or the policy file can
-    // trigger another lookup and overwrite it.
+    // getpwuid and getpwnam share one static result buffer, so copy the name
+    // before the target user, the groups, or the policy file can overwrite it.
     const current_user = allocator.dupe(u8, std.mem.span(current.*.pw_name)) catch {
         try writeAll(init.io, std.Io.File.stderr(), "elev: calloc\n");
         std.process.exit(1);
@@ -152,27 +150,41 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(1);
     };
     defer allocator.free(scope_data);
-    var scope_buffer: [32]u8 = undefined;
+    var scope_buffer: [17]u8 = undefined;
     const scope = pam.buildCacheScope(scope_data, &scope_buffer);
-    var session = pam.authenticate(init.io, allocator, context.user, scope, scope_data, match.nopass, match.persist) catch |err| {
-        if (err == error.AuthenticationCoordinationFailed) {
-            common.audit.record(.{
-                .kind = "auth coordination failed",
-                .user = context.user,
-                .target = context.target_name,
-                .tty = tty,
-                .command = context.command,
-            });
-            try writeAll(init.io, std.Io.File.stderr(), "elev: authentication coordination failed\n");
-        } else {
-            common.audit.record(.{
-                .kind = "auth failed",
-                .user = context.user,
-                .target = context.target_name,
-                .tty = tty,
-                .command = context.command,
-            });
-            try writeAll(init.io, std.Io.File.stderr(), "elev: auth failed\n");
+    var session = pam.authenticate(init.io, allocator, context.user, scope, scope_data, match.nopass, match.persist, options.non_interactive) catch |err| {
+        const stderr = std.Io.File.stderr();
+        switch (err) {
+            error.PasswordRequired => {
+                common.audit.record(.{
+                    .kind = "password required",
+                    .user = context.user,
+                    .target = context.target_name,
+                    .tty = tty,
+                    .command = context.command,
+                });
+                try writeAll(init.io, stderr, "elev: a password is required\n");
+            },
+            error.AuthenticationCoordinationFailed => {
+                common.audit.record(.{
+                    .kind = "auth coordination failed",
+                    .user = context.user,
+                    .target = context.target_name,
+                    .tty = tty,
+                    .command = context.command,
+                });
+                try writeAll(init.io, stderr, "elev: authentication coordination failed\n");
+            },
+            else => {
+                common.audit.record(.{
+                    .kind = "auth failed",
+                    .user = context.user,
+                    .target = context.target_name,
+                    .tty = tty,
+                    .command = context.command,
+                });
+                try writeAll(init.io, stderr, "elev: auth failed\n");
+            },
         }
         std.process.exit(1);
     };
@@ -182,6 +194,7 @@ pub fn main(init: std.process.Init) !void {
         switch (err) {
             error.PipeFailed => try writeAll(init.io, std.Io.File.stderr(), "elev: pipe\n"),
             error.ForkFailed => try writeAll(init.io, std.Io.File.stderr(), "elev: fork\n"),
+            error.PtyFailed => try writeAll(init.io, std.Io.File.stderr(), "elev: pty\n"),
             error.OutOfMemory => try writeAll(init.io, std.Io.File.stderr(), "elev: calloc\n"),
         }
         std.process.exit(1);
@@ -211,16 +224,19 @@ fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8) CliError!Op
     const long_options = [_]c.struct_option{
         .{ .name = "help", .has_arg = c.no_argument, .flag = null, .val = 'h' },
         .{ .name = "version", .has_arg = c.no_argument, .flag = null, .val = 'v' },
+        .{ .name = "user", .has_arg = c.required_argument, .flag = null, .val = 'u' },
+        .{ .name = "non-interactive", .has_arg = c.no_argument, .flag = null, .val = 'n' },
         .{ .name = "reset-timestamp", .has_arg = c.no_argument, .flag = null, .val = 'k' },
         .{ .name = "reset-all-timestamps", .has_arg = c.no_argument, .flag = null, .val = 'K' },
         .{ .name = null, .has_arg = 0, .flag = null, .val = 0 },
     };
     while (true) {
-        const ch = c.getopt_long(@intCast(args.len), c_argv.items.ptr, "+u:vhkK", &long_options, null);
+        const ch = c.getopt_long(@intCast(args.len), c_argv.items.ptr, "+nu:vhkK", &long_options, null);
         if (ch == -1) break;
         switch (ch) {
             'k' => result.reset_timestamp = true,
             'K' => result.reset_all_timestamps = true,
+            'n' => result.non_interactive = true,
             'u' => {
                 if (result.owned_target_user) |old| allocator.free(old);
                 const owned = allocator.dupe(u8, std.mem.span(c.optarg)) catch return error.OutOfMemory;
@@ -270,7 +286,10 @@ fn printHelp(io: std.Io, file: std.Io.File) !void {
         "\nOptions:\n" ++
             "  -h, --help                  Show this help text and exit.\n" ++
             "  -v, --version               Show version information and exit.\n" ++
-            "  -u user                     Run the command as user instead of root.\n" ++
+            "  -u, --user user             Run the command as user instead of root.\n" ++
+            "                              A user may be named, or given as a numeric\n" ++
+            "                              id, optionally written as #id.\n" ++
+            "  -n, --non-interactive       Never prompt; fail if a password is needed.\n" ++
             "  -k, --reset-timestamp       Drop the current TTY authentication cache.\n" ++
             "  -K, --reset-all-timestamps  Drop all authentication caches for this user.\n",
     );
@@ -285,6 +304,24 @@ test "native CLI uses getopt grouping, attached arguments, and stops at command"
     try std.testing.expectEqualStrings("daemon", options.target_user);
     try std.testing.expectEqual(@as(usize, 2), options.command.len);
     try std.testing.expectEqualStrings("-n", options.command[1]);
+    // The option belongs to the command, not to elev.
+    try std.testing.expect(!options.non_interactive);
+}
+
+test "long options and non-interactive mode are accepted" {
+    const args = [_][]const u8{ "elev", "--non-interactive", "--user=daemon", "--", "/bin/echo", "hi" };
+    var options = try parseArgs(std.testing.allocator, &args);
+    defer options.deinit(std.testing.allocator);
+    try std.testing.expect(options.non_interactive);
+    try std.testing.expectEqualStrings("daemon", options.target_user);
+    try std.testing.expectEqual(@as(usize, 2), options.command.len);
+    try std.testing.expectEqualStrings("/bin/echo", options.command[0]);
+
+    const spaced = [_][]const u8{ "elev", "-n", "--user", "#0", "/bin/echo" };
+    var second = try parseArgs(std.testing.allocator, &spaced);
+    defer second.deinit(std.testing.allocator);
+    try std.testing.expect(second.non_interactive);
+    try std.testing.expectEqualStrings("#0", second.target_user);
 }
 
 test "native CLI accepts reset without a command" {

@@ -222,10 +222,9 @@ fn atomMatches(atom: []const u8, byte: u8) bool {
     return atom[0] == '.' or atom[0] == byte;
 }
 
-// The restricted regex is a concatenation of atoms. Dynamic programming keeps
-// only reachable argument offsets, and an unbounded atom scans each byte of the
-// argument at most once per atom, so matching is O(pattern_atoms * value.len)
-// and cannot be pushed into quadratic behaviour by a repetitive pattern.
+// A concatenation of atoms, matched by keeping only the reachable argument
+// offsets. An unbounded atom scans each byte at most once per atom, so this stays
+// O(pattern_atoms * value.len) even for a repetitive pattern.
 fn regexMatch(text: []const u8, value: []const u8) bool {
     if (value.len > 4096 or text.len > 4096) return false;
     var current: [4097]bool = [_]bool{false} ** 4097;
@@ -239,9 +238,8 @@ fn regexMatch(text: []const u8, value: []const u8) bool {
         for (0..value.len + 1) |start| {
             if (!current[start]) continue;
             if (atom.min == 0) next[start] = true;
-            // An unbounded atom consumes a maximal run of matching bytes. A run
-            // that starts inside an already scanned run ends at the same byte,
-            // so every offset it would mark is marked already.
+            // A run starting inside an already scanned run ends at the same byte,
+            // so everything it would mark is marked already.
             if (atom.max == null) {
                 if (covered) |limit| {
                     if (start <= limit) continue;

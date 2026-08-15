@@ -10,9 +10,11 @@ const c = @cImport({
     @cInclude("errno.h");
     @cInclude("fcntl.h");
     @cInclude("grp.h");
+    @cInclude("poll.h");
     @cInclude("stdio.h");
     @cInclude("stdlib.h");
     @cInclude("string.h");
+    @cInclude("sys/ioctl.h");
     @cInclude("sys/stat.h");
     @cInclude("sys/types.h");
     @cInclude("sys/wait.h");
@@ -54,6 +56,78 @@ const Terminal = struct {
         if (self.fd != c.STDIN_FILENO) _ = c.close(self.fd);
         self.saved = false;
     }
+
+    /// The caller's terminal must stop interpreting input and translating output,
+    /// or every keystroke and newline would be processed twice.
+    fn makeRaw(self: *Terminal) bool {
+        if (!self.saved) return false;
+        var raw = self.state;
+        raw.iflag.BRKINT = false;
+        raw.iflag.ICRNL = false;
+        raw.iflag.INPCK = false;
+        raw.iflag.ISTRIP = false;
+        raw.iflag.IXON = false;
+        raw.oflag.OPOST = false;
+        raw.lflag.ECHO = false;
+        raw.lflag.ECHONL = false;
+        raw.lflag.ICANON = false;
+        raw.lflag.ISIG = false;
+        raw.lflag.IEXTEN = false;
+        raw.cflag.PARENB = false;
+        raw.cflag.CSIZE = .CS8;
+        raw.cc[@intFromEnum(std.posix.V.MIN)] = 1;
+        raw.cc[@intFromEnum(std.posix.V.TIME)] = 0;
+        std.posix.tcsetattr(self.fd, .FLUSH, raw) catch return false;
+        return true;
+    }
+};
+
+/// Without one, the caller keeps a descriptor for the same terminal a root
+/// process reads from, which is the classic hijacking surface. With one, the
+/// command gets its own session and terminal and elev copies bytes between them.
+const Pty = struct {
+    master: c_int = -1,
+    name: [64]u8 = undefined,
+    name_len: usize = 0,
+
+    fn open(reference: c_int) ?Pty {
+        const master = c.posix_openpt(c.O_RDWR | c.O_NOCTTY | c.O_CLOEXEC);
+        if (master == -1) return null;
+        var self = Pty{ .master = master };
+        var ok = false;
+        defer if (!ok) {
+            _ = c.close(master);
+        };
+        if (c.grantpt(master) != 0 or c.unlockpt(master) != 0) return null;
+        const raw = c.ptsname(master) orelse return null;
+        const name = std.mem.span(raw);
+        if (name.len == 0 or name.len >= self.name.len) return null;
+        @memcpy(self.name[0..name.len], name);
+        self.name[name.len] = 0;
+        self.name_len = name.len;
+        // Start from the caller's own settings so the command sees the terminal it
+        // would have seen.
+        if (std.posix.tcgetattr(reference)) |state| {
+            std.posix.tcsetattr(master, .NOW, state) catch {};
+        } else |_| {}
+        self.syncSize(reference);
+        ok = true;
+        return self;
+    }
+
+    fn slaveName(self: *const Pty) [:0]const u8 {
+        return self.name[0..self.name_len :0];
+    }
+
+    fn syncSize(self: *const Pty, reference: c_int) void {
+        var size: c.struct_winsize = undefined;
+        if (c.ioctl(reference, c.TIOCGWINSZ, &size) == 0) _ = c.ioctl(self.master, c.TIOCSWINSZ, &size);
+    }
+
+    fn close(self: *Pty) void {
+        if (self.master != -1) _ = c.close(self.master);
+        self.master = -1;
+    }
 };
 
 fn pipeCloexec() ![2]c_int {
@@ -62,23 +136,21 @@ fn pipeCloexec() ![2]c_int {
     return fds;
 }
 
-/// How much of a caller-supplied value elev is willing to forward.
 const ValuePolicy = enum {
-    /// Inherited through keepenv or PAM: reaches locale and terminfo lookups.
+    /// Automatic TERM and PAM locale values reach lookup machinery.
     inherited,
-    /// Copied because policy explicitly asked for this variable.
+    /// Copied because administrator policy explicitly requested the value.
     requested,
 };
 
 fn acceptableValue(policy: ValuePolicy, value: []const u8) bool {
     return switch (policy) {
-        .inherited => util.isSafeKeepenvValue(value),
-        .requested => util.isSafeSetenvValue(value),
+        .inherited => util.isSafeInheritedValue(value),
+        .requested => util.isRepresentablePolicyValue(value),
     };
 }
 
-/// Snapshot one variable from the caller's environment. A value that fails
-/// validation is treated as if the variable were unset rather than passed on.
+/// A value that fails validation is treated as if the variable were unset.
 fn saveEnv(name: [*:0]const u8, slot: *?[*:0]u8, policy: ValuePolicy, saved_errno: *c_int) bool {
     slot.* = null;
     const value = c.getenv(name) orelse return true;
@@ -118,8 +190,8 @@ fn clearEnvironment() bool {
 fn applyPamEnv(env: *const std.process.Environ.Map, saved_errno: *c_int) bool {
     for (env.keys(), env.values()) |name_slice, value_slice| {
         if (name_slice.len == 0 or name_slice.len > util.max_env_name_len) continue;
-        if (!util.isSafeKeepenvName(name_slice)) continue;
-        if (!util.isSafeKeepenvValue(value_slice)) continue;
+        if (!util.isPamEnvName(name_slice)) continue;
+        if (!util.isSafeInheritedValue(value_slice)) continue;
         const name = std.heap.c_allocator.dupeZ(u8, name_slice) catch {
             saved_errno.* = c.ENOMEM;
             return false;
@@ -196,7 +268,7 @@ fn secureEnv(rule: *const common.Rule, context: *const common.Context, env: *con
             return false;
         };
         defer allocator.free(name);
-        if (!saveEnv(name.ptr, &keep[i], .inherited, &saved_errno)) return false;
+        if (!saveEnv(name.ptr, &keep[i], .requested, &saved_errno)) return false;
     }
     if (!saveEnv("TERM", &term, .inherited, &saved_errno)) return false;
     for (rule.setenv[0..rule.setenv_count], 0..) |item_opt, i| {
@@ -322,18 +394,15 @@ fn isScriptFd(fd: c_int) !bool {
     return count == magic.len and magic[0] == '#' and magic[1] == '!';
 }
 
-/// Ownership requirements for a digest-pinned executable. Only relaxed by the
-/// unit tests, which cannot create a root-owned file.
+/// Only relaxed by the unit tests, which cannot create a root-owned file.
 const DigestPolicy = struct { require_root_owner: bool = true };
 
 fn verifyDigestFd(fd: c_int, expected: [32]u8, policy: DigestPolicy) !void {
     var st: c.struct_stat = undefined;
     if (c.fstat(fd, &st) != 0) return error.StatFailed;
     if ((st.st_mode & c.S_IFMT) != c.S_IFREG) return error.NotRegularFile;
-    // The digest is taken from this descriptor and the very same descriptor is
-    // executed, so the pathname cannot be swapped in between. The bytes behind
-    // it still could be rewritten in place, so a digest is only trusted for a
-    // file that nobody but root can modify.
+    // The same descriptor is hashed and executed, so the pathname cannot be
+    // swapped in between; the bytes behind it still could be rewritten in place.
     if (policy.require_root_owner) {
         if (st.st_uid != 0) return error.NotOwnedByRoot;
         if ((st.st_mode & (c.S_IWGRP | c.S_IWOTH)) != 0) return error.WritableByOthers;
@@ -366,9 +435,8 @@ fn closeSpan(first: i64, last: i64) void {
     while (fd <= @min(last, max)) : (fd += 1) _ = c.close(@intCast(fd));
 }
 
-/// Directory holding the command must be root-owned and unwritable by anyone
-/// else, otherwise the pathname could be pointed at a different file after it has
-/// been checked.
+/// Otherwise the pathname could be pointed at a different file after the file
+/// itself has been checked.
 fn verifyTrustedDirectory(command: [*:0]const u8) !void {
     const path = std.mem.span(command);
     const slash = std.mem.lastIndexOfScalar(u8, path, '/') orelse return error.NotAbsolutePath;
@@ -381,10 +449,8 @@ fn verifyTrustedDirectory(command: [*:0]const u8) !void {
     if ((st.st_mode & (c.S_IWGRP | c.S_IWOTH)) != 0) return error.DirectoryWritableByOthers;
 }
 
-/// Verify that only root can change the command, and return a descriptor for it
-/// when that descriptor can be executed directly. Returns -1 when the checks
-/// passed but the command has to be executed by pathname, which is the case for
-/// shebang scripts and on systems without descriptor execution.
+/// Returns -1 when the checks passed but the command has to be executed by
+/// pathname: a shebang script, or a system without descriptor execution.
 fn openTrustedCommand(command: [*:0]const u8) !c_int {
     try verifyTrustedDirectory(command);
     const fd = std.posix.openat(std.posix.AT.FDCWD, std.mem.span(command), .{ .CLOEXEC = true }, 0) catch return error.OpenFailed;
@@ -415,18 +481,84 @@ fn resolveExecFd(rule: *const common.Rule, command: [*:0]const u8) !c_int {
     return -1;
 }
 
-/// Policy may state the command's file-creation mask exactly. Otherwise the
-/// caller's mask is kept, but forced to at least the default floor so that a
-/// privileged command cannot be made to create group- or world-writable files.
-fn effectiveUmask(configured: ?u16, caller: u16) u16 {
-    return if (configured) |value| value else caller | common.default_umask_floor;
+/// An explicit policy value is authoritative; otherwise use the fixed default.
+fn effectiveUmask(configured: ?u16) u16 {
+    return configured orelse 0o022;
+}
+
+fn writeAllFd(fd: c_int, bytes: []const u8) !void {
+    var written: usize = 0;
+    while (written < bytes.len) {
+        const n = c.write(fd, bytes[written..].ptr, bytes.len - written);
+        if (n < 0) {
+            if (errnoPtr().* == c.EINTR) continue;
+            return error.WriteFailed;
+        }
+        if (n == 0) return error.WriteFailed;
+        written += @intCast(n);
+    }
+}
+
+/// Runs before privileges are dropped, because the slave device belongs to the
+/// caller.
+fn attachPty(pty: *const Pty, fds: *[2]c_int) void {
+    if (c.setsid() == -1) childFail(fds, errnoPtr().*, "setsid");
+    const slave = c.open(pty.slaveName().ptr, c.O_RDWR);
+    if (slave == -1) childFail(fds, errnoPtr().*, "open pty");
+    // Redundant on Linux, required elsewhere.
+    _ = c.ioctl(slave, c.TIOCSCTTY, @as(c_int, 0));
+    if (c.dup2(slave, 0) == -1 or c.dup2(slave, 1) == -1 or c.dup2(slave, 2) == -1)
+        childFail(fds, errnoPtr().*, "dup2");
+    if (slave > 2) _ = c.close(slave);
+}
+
+/// Runs until the command's side is gone, draining output that is still buffered
+/// when it exits.
+fn relayPty(pty: *Pty, terminal_fd: c_int) void {
+    var buffer: [4096]u8 = undefined;
+    var watch = [_]c.struct_pollfd{
+        .{ .fd = terminal_fd, .events = c.POLLIN, .revents = 0 },
+        .{ .fd = pty.master, .events = c.POLLIN, .revents = 0 },
+    };
+    while (true) {
+        if (c.poll(&watch, 2, -1) < 0) {
+            if (errnoPtr().* != c.EINTR) return;
+            if (common.signals.taken()) |signo| {
+                if (signo == .WINCH) pty.syncSize(terminal_fd);
+            }
+            continue;
+        }
+        if (watch[0].revents != 0) {
+            const count = c.read(terminal_fd, &buffer, buffer.len);
+            if (count > 0) {
+                writeAllFd(pty.master, buffer[0..@intCast(count)]) catch return;
+            } else if (count == 0 or (errnoPtr().* != c.EINTR and errnoPtr().* != c.EAGAIN)) {
+                // The caller's input ended; keep relaying the command's output.
+                watch[0].fd = -1;
+            }
+        }
+        if (watch[1].revents != 0) {
+            const count = c.read(pty.master, &buffer, buffer.len);
+            if (count > 0) {
+                writeAllFd(terminal_fd, buffer[0..@intCast(count)]) catch return;
+            } else if (count == 0 or (errnoPtr().* != c.EINTR and errnoPtr().* != c.EAGAIN)) {
+                // EOF, or EIO once the last slave descriptor is closed.
+                return;
+            }
+        }
+    }
+}
+
+fn stdioIsTerminal(io: std.Io) bool {
+    return (std.Io.File.stdin().isTty(io) catch false) and
+        (std.Io.File.stdout().isTty(io) catch false) and
+        (std.Io.File.stderr().isTty(io) catch false);
 }
 
 const FdSpan = struct { first: i64, last: i64 };
 
-/// Descriptor ranges to close, skipping the ones elev still needs. Kept separate
-/// from the closing itself so the arithmetic can be tested without closing the
-/// test runner's own descriptors.
+/// Kept separate from the closing itself so the arithmetic can be tested without
+/// closing the test runner's own descriptors.
 fn inheritedSpans(keep_first: c_int, keep_second: c_int) [3]?FdSpan {
     var keep = [_]c_int{ keep_first, keep_second };
     if (keep[0] > keep[1]) std.mem.swap(c_int, &keep[0], &keep[1]);
@@ -446,16 +578,16 @@ fn inheritedSpans(keep_first: c_int, keep_second: c_int) [3]?FdSpan {
 }
 
 /// Close every descriptor the caller may have left open, keeping only the two
-/// elev still needs. Descriptors 0, 1 and 2 are preserved; startup guarantees
-/// they are open.
+/// elev still needs. Startup guarantees 0, 1 and 2 are open.
 fn closeInheritedFds(keep_first: c_int, keep_second: c_int) void {
     for (inheritedSpans(keep_first, keep_second)) |span_opt| {
         if (span_opt) |span| closeSpan(span.first, span.last);
     }
 }
 
-fn runChild(context: *const common.Context, rule: *const common.Rule, env: *const std.process.Environ.Map, fds: *[2]c_int, argv: [*c][*c]u8, target_name: [*:0]const u8) noreturn {
+fn runChild(context: *const common.Context, rule: *const common.Rule, env: *const std.process.Environ.Map, fds: *[2]c_int, argv: [*c][*c]u8, target_name: [*:0]const u8, pty: ?*const Pty) noreturn {
     _ = c.close(fds[0]);
+    if (pty) |device| attachPty(device, fds);
     const command: [*:0]const u8 = @ptrCast(argv[0]);
     const exec_fd = resolveExecFd(rule, command) catch |err| {
         writeExecStatus(fds[1], 126);
@@ -465,8 +597,8 @@ fn runChild(context: *const common.Context, rule: *const common.Rule, env: *cons
     if (c.initgroups(target_name, context.target_gid) != 0) childFail(fds, errnoPtr().*, "initgroups");
     if (c.setgid(context.target_gid) != 0) childFail(fds, errnoPtr().*, "setgid");
     if (c.setuid(context.target_uid) != 0) childFail(fds, errnoPtr().*, "setuid");
-    const caller_umask: u16 = @truncate(c.umask(0o077));
-    _ = c.umask(@intCast(effectiveUmask(rule.umask, caller_umask)));
+    _ = c.umask(0o077);
+    _ = c.umask(@intCast(effectiveUmask(rule.umask)));
     if (!secureEnv(rule, context, env)) childFail(fds, errnoPtr().*, "secure_env");
     closeInheritedFds(fds[1], exec_fd);
     if (exec_fd >= 0) {
@@ -500,15 +632,14 @@ fn waitStatus(status: u32) c_int {
 fn waitChild(pid: c.pid_t) ?c_int {
     var status: c_int = undefined;
     while (c.waitpid(pid, &status, 0) == -1) {
-        // A recorded signal interrupts the wait; keep waiting so that the
-        // terminal is restored only after the command is gone.
+        // Keep waiting, so the terminal is restored only after the command is gone.
         if (errnoPtr().* == c.EINTR) continue;
         return null;
     }
     return waitStatus(@bitCast(status));
 }
 
-pub const RunError = error{ OutOfMemory, PipeFailed, ForkFailed };
+pub const RunError = error{ OutOfMemory, PipeFailed, ForkFailed, PtyFailed };
 
 fn shouldLogSuccess(rule: *const common.Rule) bool {
     return !rule.nolog;
@@ -538,24 +669,36 @@ pub fn run(io: std.Io, allocator: std.mem.Allocator, context: *const common.Cont
     defer env.deinit();
     var terminal = Terminal{};
     terminal.save(io);
+    var pty: ?Pty = null;
+    defer if (pty) |*device| device.close();
+    // Nothing to isolate when the caller has no terminal of their own.
+    if (rule.pty and terminal.saved and stdioIsTerminal(io)) {
+        pty = Pty.open(terminal.fd);
+        if (pty == null or !terminal.makeRaw()) {
+            session.deinit();
+            terminal.restore(context);
+            return error.PtyFailed;
+        }
+    }
+    const watched = if (pty == null) &common.signals.on_wait else &common.signals.on_wait_pty;
     var fds = pipeCloexec() catch {
         session.deinit();
         terminal.restore(context);
         return error.PipeFailed;
     };
-    // From here until the command has been reaped, a terminating signal must not
-    // kill elev outright: the terminal state and the PAM session belong to it.
-    common.signals.watch(&common.signals.on_wait);
+    // Until the command has been reaped, a terminating signal must not kill elev
+    // outright: the terminal state and the PAM session belong to it.
+    common.signals.watch(watched);
     const pid = c.fork();
     if (pid == -1) {
-        common.signals.unwatch(&common.signals.on_wait);
+        common.signals.unwatch(watched);
         _ = c.close(fds[0]);
         _ = c.close(fds[1]);
         session.deinit();
         terminal.restore(context);
         return error.ForkFailed;
     }
-    if (pid == 0) runChild(context, rule, &env, &fds, argv.items.ptr, target_name.ptr);
+    if (pid == 0) runChild(context, rule, &env, &fds, argv.items.ptr, target_name.ptr, if (pty) |*device| device else null);
     common.signals.forwardTo(@intCast(pid));
 
     _ = c.close(fds[1]);
@@ -588,6 +731,7 @@ pub fn run(io: std.Io, allocator: std.mem.Allocator, context: *const common.Cont
         }),
     }
     _ = c.close(fds[0]);
+    if (pty) |*device| relayPty(device, terminal.fd);
     const status = waitChild(pid) orelse wait_failed: {
         common.audit.record(.{
             .kind = "wait failed",
@@ -600,20 +744,60 @@ pub fn run(io: std.Io, allocator: std.mem.Allocator, context: *const common.Cont
         break :wait_failed 1;
     };
     common.signals.forwardTo(0);
-    common.signals.unwatch(&common.signals.on_wait);
+    common.signals.unwatch(watched);
     terminal.restore(context);
     session.deinit();
     return status;
 }
 
-fn writeAllFd(fd: c_int, bytes: []const u8) !void {
-    var written: usize = 0;
-    while (written < bytes.len) {
-        const n = c.write(fd, bytes[written..].ptr, bytes.len - written);
-        if (n < 0) return error.WriteFailed;
-        if (n == 0) return error.WriteFailed;
-        written += @intCast(n);
+test "a pseudo terminal carries bytes in both directions and tracks its size" {
+    var pty = Pty.open(c.STDIN_FILENO) orelse return error.SkipZigTest;
+    defer pty.close();
+    try std.testing.expect(std.mem.startsWith(u8, pty.slaveName(), "/dev/"));
+
+    const slave = c.open(pty.slaveName().ptr, c.O_RDWR | c.O_NOCTTY);
+    if (slave == -1) return error.SkipZigTest;
+    defer _ = c.close(slave);
+
+    var state = try std.posix.tcgetattr(slave);
+    state.lflag.ECHO = false;
+    state.lflag.ICANON = false;
+    try std.posix.tcsetattr(slave, .FLUSH, state);
+
+    try writeAllFd(pty.master, "abc");
+    var buffer: [16]u8 = undefined;
+    const read_in = c.read(slave, &buffer, buffer.len);
+    try std.testing.expect(read_in > 0);
+    try std.testing.expectEqualStrings("abc", buffer[0..@intCast(read_in)]);
+
+    try writeAllFd(slave, "xy");
+    const read_out = c.read(pty.master, &buffer, buffer.len);
+    try std.testing.expect(read_out > 0);
+    try std.testing.expectEqualStrings("xy", buffer[0..@intCast(read_out)]);
+
+    var size: c.struct_winsize = .{ .ws_row = 24, .ws_col = 80, .ws_xpixel = 0, .ws_ypixel = 0 };
+    if (c.ioctl(pty.master, c.TIOCSWINSZ, &size) == 0) {
+        var seen: c.struct_winsize = undefined;
+        try std.testing.expectEqual(@as(c_int, 0), c.ioctl(slave, c.TIOCGWINSZ, &seen));
+        try std.testing.expectEqual(@as(c_ushort, 24), seen.ws_row);
+        try std.testing.expectEqual(@as(c_ushort, 80), seen.ws_col);
     }
+}
+
+test "raw mode disables the local line discipline" {
+    var terminal = Terminal{};
+    terminal.save(std.testing.io);
+    if (!terminal.saved) return error.SkipZigTest;
+    defer terminal.restore(&.{ .user = "test", .target_name = "test", .command = &.{} });
+    const original = terminal.state;
+    try std.testing.expect(terminal.makeRaw());
+    const applied = try std.posix.tcgetattr(terminal.fd);
+    try std.testing.expect(!applied.lflag.ICANON);
+    try std.testing.expect(!applied.lflag.ECHO);
+    try std.testing.expect(!applied.lflag.ISIG);
+    try std.testing.expect(!applied.oflag.OPOST);
+    try std.testing.expectEqual(@as(u8, 1), applied.cc[@intFromEnum(std.posix.V.MIN)]);
+    try std.posix.tcsetattr(terminal.fd, .FLUSH, original);
 }
 
 test "digest verification hashes an opened descriptor and rejects scripts" {
@@ -690,19 +874,14 @@ test "descriptor spans cover everything except the kept descriptors" {
 test "inherited values are filtered more strictly than requested ones" {
     try std.testing.expect(acceptableValue(.inherited, "xterm"));
     try std.testing.expect(!acceptableValue(.inherited, "/tmp/evil"));
-    try std.testing.expect(acceptableValue(.requested, "/tmp/dir:/other"));
-    try std.testing.expect(!acceptableValue(.requested, "line\nbreak"));
+    try std.testing.expect(acceptableValue(.requested, "/tmp/dir:%value\nother"));
+    try std.testing.expect(!acceptableValue(.requested, "x" ** (util.max_setenv_value_len + 1)));
 }
 
-test "the command umask never loosens the default floor" {
-    // No policy value: the caller's mask is honoured but never below the floor.
-    try std.testing.expectEqual(@as(u16, 0o022), effectiveUmask(null, 0o000));
-    try std.testing.expectEqual(@as(u16, 0o022), effectiveUmask(null, 0o022));
-    try std.testing.expectEqual(@as(u16, 0o077), effectiveUmask(null, 0o077));
-    try std.testing.expectEqual(@as(u16, 0o023), effectiveUmask(null, 0o001));
-    // An explicit policy value is authoritative in both directions.
-    try std.testing.expectEqual(@as(u16, 0o002), effectiveUmask(0o002, 0o077));
-    try std.testing.expectEqual(@as(u16, 0o077), effectiveUmask(0o077, 0o000));
+test "the command umask defaults to 022 or uses explicit policy exactly" {
+    try std.testing.expectEqual(@as(u16, 0o022), effectiveUmask(null));
+    try std.testing.expectEqual(@as(u16, 0o002), effectiveUmask(0o002));
+    try std.testing.expectEqual(@as(u16, 0o077), effectiveUmask(0o077));
 }
 
 test "safeowner accepts a root owned command and refuses a caller owned path" {
@@ -776,6 +955,11 @@ test "setenv is a final overlay over defaults and keepenv using caller snapshot"
     try std.testing.expect(c.getenv("ELEV_TEST_GONE") == null);
     try std.testing.expectEqualStrings("from-source", std.mem.span(c.getenv("ELEV_TEST_FROM").?));
     try std.testing.expect(c.getenv("ELEV_TEST_ABSENT") == null);
+}
+
+test "explicit policy values are broad while automatic values stay strict" {
+    try std.testing.expect(acceptableValue(.requested, "/opt/lib:%s\nvalue"));
+    try std.testing.expect(!acceptableValue(.inherited, "/opt/lib:%s\nvalue"));
 }
 
 test "an unsafe inherited value is dropped as if the variable were unset" {

@@ -20,7 +20,7 @@ pub const c = @cImport({
     @cInclude("unistd.h");
 });
 
-pub const Error = error{ AuthenticationFailed, AuthenticationCoordinationFailed, OutOfMemory, PersistenceFailed };
+pub const Error = error{ AuthenticationFailed, AuthenticationCoordinationFailed, PasswordRequired, OutOfMemory, PersistenceFailed };
 
 fn errnoPtr() *c_int {
     return c.__errno_location();
@@ -79,9 +79,8 @@ const OwnedLine = struct {
     }
 };
 
-/// Longest secret elev is willing to read. The prompt reads from the caller's
-/// own terminal, so an unbounded line would let them grow a root-owned buffer at
-/// will; an over-long line is refused rather than silently truncated.
+/// The prompt reads from the caller's own terminal, so an unbounded line would
+/// let them grow a root-owned buffer at will.
 const max_password: usize = 1024;
 
 const ReadOutcome = union(enum) { line: usize, interrupted, failed };
@@ -103,13 +102,10 @@ fn readPasswordLine(fd: c_int, buf: []u8) ReadOutcome {
     }
 }
 
-/// Read one line from the controlling terminal with echo optionally disabled.
-///
-/// A signal must not terminate elev while echo is off, or the caller is left
-/// with a terminal that shows nothing they type. Terminating signals are
-/// therefore recorded, the terminal is restored, and only then is the signal
-/// re-raised with its default disposition. A stop signal suspends the process
-/// with the terminal already restored and re-prompts after it resumes.
+/// A signal must not terminate elev while echo is off, or the caller is left with
+/// a terminal that shows nothing they type: signals are recorded, the terminal is
+/// restored, and only then is the signal re-raised. A stop signal re-prompts once
+/// the process resumes.
 fn readLine(io: std.Io, echo: bool, prompt: ?[*:0]const u8) ?OwnedLine {
     const fd = openPromptFd(io);
     if (fd == -1) return null;
@@ -173,27 +169,27 @@ fn readLine(io: std.Io, echo: bool, prompt: ?[*:0]const u8) ?OwnedLine {
     }
 }
 
-fn passwordPrompt(user: ?[*:0]const u8, prompt: ?[*:0]const u8) ?[*:0]u8 {
-    const u = user orelse return if (prompt) |p| c.strdup(p) else null;
-    if (u[0] == 0) return if (prompt) |p| c.strdup(p) else null;
-    if (prompt) |p| if (c.strcmp(p, "Password: ") != 0 and c.strcmp(p, "Password:") != 0) return c.strdup(p);
-    const n = c.snprintf(null, 0, "Password for %s: ", u);
-    if (n < 0) return null;
-    const result: [*c]u8 = @ptrCast(c.calloc(@intCast(n + 1), 1) orelse return null);
-    _ = c.snprintf(result, @intCast(n + 1), "Password for %s: ", u);
-    return @ptrCast(result);
+/// Written by hand so the buffer is provably large enough and there is no error
+/// path to dismiss.
+fn hexHash(value: u64, out: *[17]u8) [:0]const u8 {
+    const digits = "0123456789abcdef";
+    var i: usize = 0;
+    while (i < 16) : (i += 1) {
+        const shift: u6 = @intCast((15 - i) * 4);
+        out[i] = digits[@as(usize, @intCast((value >> shift) & 0xf))];
+    }
+    out[16] = 0;
+    return out[0..16 :0];
 }
 
 fn userHash(user: []const u8, out: *[17]u8) [:0]const u8 {
-    return std.fmt.bufPrintZ(out, "{x:0>16}", .{hashBytes(user)}) catch unreachable;
+    return hexHash(hashBytes(user), out);
 }
 
-/// Longest single filename elev builds inside the runtime directory.
 const max_name: usize = 256;
 
-/// Name of the timestamp file for this user, terminal, and scope. A device name
-/// can contain '/', so the result is flattened into one component that cannot
-/// escape the runtime directory.
+/// A device name can contain '/', so the result is flattened into one component
+/// that cannot escape the runtime directory.
 fn persistName(io: std.Io, user: [*:0]const u8, scope: ?[*:0]const u8, out: *[max_name]u8) ?[:0]const u8 {
     var raw: [c.PATH_MAX]u8 = undefined;
     if (!controllingTtyPath(io, &raw, raw.len)) return null;
@@ -222,10 +218,9 @@ fn validRuntimeDirFd(fd: c_int) bool {
     return isMode(st, c.S_IFDIR) and st.st_uid == 0 and (st.st_mode & (c.S_IWGRP | c.S_IWOTH)) == 0;
 }
 
-/// The runtime directory is opened once and validated through its descriptor.
-/// Every timestamp and lock file is then reached with *at() calls relative to
-/// that descriptor, so no component is resolved by name a second time and there
-/// is no window between the check and the use.
+/// Opened once and validated through its descriptor; every timestamp and lock
+/// file is then reached with *at() calls relative to it, so nothing is resolved by
+/// name twice.
 const RuntimeDir = struct {
     fd: c_int,
 
@@ -319,10 +314,48 @@ const AuthLock = struct {
     }
 };
 
-fn coordinateAuthentication(dir_fd: c_int, name: []const u8, expected_uid: c.uid_t, flow: anytype) Error!void {
+/// The lock is held only while PAM talks to the caller, but a stuck prompt would
+/// otherwise block every later invocation on that terminal for as long as it
+/// lives.
+const auth_lock_wait_ms: u64 = 60_000;
+const auth_lock_poll_ms: u64 = 100;
+
+fn sleepMs(ms: u64) void {
+    var request: c.struct_timespec = .{
+        .tv_sec = @intCast(ms / 1000),
+        .tv_nsec = @intCast((ms % 1000) * 1_000_000),
+    };
+    while (c.nanosleep(&request, &request) != 0 and errnoPtr().* == c.EINTR) {}
+}
+
+/// Acquire the lock within a bounded budget instead of blocking indefinitely.
+fn acquireBounded(lock: *AuthLock, budget_ms: u64) Error!void {
+    var waited: u64 = 0;
+    while (true) {
+        if (try lock.tryAcquire()) return;
+        if (waited >= budget_ms) return error.AuthenticationCoordinationFailed;
+        sleepMs(auth_lock_poll_ms);
+        waited += auth_lock_poll_ms;
+    }
+}
+
+fn acquireWithNotice(lock: *AuthLock) Error!void {
+    if (try lock.tryAcquire()) return;
+    // A silent wait is indistinguishable from a hang.
+    _ = c.fputs("elev: waiting for another authentication on this terminal\n", c.stderr);
+    _ = c.fflush(c.stderr);
+    return acquireBounded(lock, auth_lock_wait_ms);
+}
+
+fn coordinateAuthentication(dir_fd: c_int, name: []const u8, expected_uid: c.uid_t, flow: anytype, wait: bool) Error!void {
     var lock = try AuthLock.openIn(dir_fd, name, expected_uid);
     defer lock.deinit();
-    try lock.acquire();
+    if (wait) {
+        try acquireWithNotice(&lock);
+    } else if (!try lock.tryAcquire()) {
+        // Another conversation owns this terminal and waiting is not allowed.
+        return error.PasswordRequired;
+    }
     try flow.finish(flow.persistValid());
 }
 
@@ -372,8 +405,8 @@ fn updatePersist(io: std.Io, user: [*:0]const u8, key: [*:0]const u8, data: []co
     defer _ = c.close(fd);
     var st: c.struct_stat = undefined;
     if (c.fstat(fd, &st) != 0 or !validPersistFile(&st)) return error.PersistenceFailed;
-    // Truncate before writing: a partial file fails the length and content check
-    // on the next visit, so an interrupted update only costs a re-authentication.
+    // A partial file fails the length and content check on the next visit, so an
+    // interrupted update only costs a re-authentication.
     if (c.ftruncate(fd, 0) != 0) return error.PersistenceFailed;
     if (c.lseek(fd, 0, c.SEEK_SET) == -1) return error.PersistenceFailed;
     var written: usize = 0;
@@ -389,8 +422,7 @@ fn unlinkEntry(dir_fd: c_int, name: [*:0]const u8) Error!void {
 }
 
 fn unlinkMatching(dir_fd: c_int, prefix: []const u8) Error!void {
-    // fdopendir takes ownership of the descriptor it is handed, so iterate over a
-    // duplicate and leave the caller's descriptor usable for unlinkat.
+    // fdopendir takes ownership of the descriptor it is handed.
     const iter_fd = c.dup(dir_fd);
     if (iter_fd == -1) return error.PersistenceFailed;
     _ = c.fcntl(iter_fd, c.F_SETFD, c.FD_CLOEXEC);
@@ -421,7 +453,6 @@ fn reset(io: std.Io, allocator: std.mem.Allocator, user: []const u8, all: bool) 
     } else {
         var name_buf: [max_name]u8 = undefined;
         if (persistName(io, user_z.ptr, null, &name_buf)) |name| {
-            // Every scoped entry for this terminal, plus the unscoped one.
             prefix = std.fmt.bufPrint(&prefix_buf, "{s}_", .{name}) catch return error.PersistenceFailed;
             try unlinkEntry(dir.fd, name.ptr);
         }
@@ -443,6 +474,9 @@ pub fn resetAllPersistence(io: std.Io, allocator: std.mem.Allocator, user: []con
 const AppState = struct {
     io: std.Io,
     user: [:0]u8,
+    non_interactive: bool = false,
+    /// Set when a prompt was refused, so the failure can be reported precisely.
+    refused_prompt: bool = false,
 };
 
 const PamClient = pam.Pam(AppState);
@@ -451,6 +485,10 @@ fn conversation(_: std.mem.Allocator, messages: pam.Messages, app: *AppState) an
     var it = messages.iter();
     while (try it.next()) |message| switch (message) {
         .prompt_echo_off => |prompt| {
+            if (app.non_interactive) {
+                app.refused_prompt = true;
+                return error.PromptRefused;
+            }
             var prompt_buf: [4096]u8 = undefined;
             const text = if (std.mem.eql(u8, prompt.message, "Password: ") or std.mem.eql(u8, prompt.message, "Password:"))
                 try std.fmt.bufPrintZ(&prompt_buf, "Password for {s}: ", .{app.user})
@@ -461,6 +499,10 @@ fn conversation(_: std.mem.Allocator, messages: pam.Messages, app: *AppState) an
             try prompt.respond(answer.bytes);
         },
         .prompt_echo_on => |prompt| {
+            if (app.non_interactive) {
+                app.refused_prompt = true;
+                return error.PromptRefused;
+            }
             const prompt_z = try std.heap.c_allocator.dupeZ(u8, prompt.message);
             defer std.heap.c_allocator.free(prompt_z);
             var answer = readLine(app.io, true, prompt_z.ptr) orelse return error.Abort;
@@ -485,8 +527,8 @@ pub const Session = struct {
     client: PamClient,
     closed: bool = false,
 
-    /// Idempotent: execution.run tears the session down as soon as the command
-    /// has been reaped, while callers keep a defer for their early-exit paths.
+    /// Idempotent: execution.run tears the session down once the command is
+    /// reaped, while callers keep a defer for their early-exit paths.
     pub fn deinit(self: *Session) void {
         if (self.closed) return;
         self.closed = true;
@@ -504,6 +546,7 @@ pub fn pamEnvMap(session: *Session) !std.process.Environ.Map {
 const AuthFlow = struct {
     io: std.Io,
     client: *PamClient,
+    app: *AppState,
     user: [*:0]const u8,
     key: [*:0]const u8,
     data: []const u8,
@@ -513,8 +556,13 @@ const AuthFlow = struct {
         return self.persist != 0 and checkPersist(self.io, self.user, self.key, self.data, self.persist);
     }
 
+    /// The credentials were not wrong, they were never asked for.
+    fn authFailure(self: *AuthFlow) Error {
+        return if (self.app.refused_prompt) error.PasswordRequired else error.AuthenticationFailed;
+    }
+
     fn finish(self: *AuthFlow, skip_authenticate: bool) Error!void {
-        if (!skip_authenticate) self.client.authenticate(.{}) catch return error.AuthenticationFailed;
+        if (!skip_authenticate) self.client.authenticate(.{}) catch return self.authFailure();
         self.client.accountMgmt(.{}) catch return error.AuthenticationFailed;
         self.client.setCred(.{ .action = .establish }) catch return error.AuthenticationFailed;
         self.client.openSession(.{}) catch return error.AuthenticationFailed;
@@ -522,14 +570,23 @@ const AuthFlow = struct {
     }
 };
 
-pub fn authenticate(io: std.Io, allocator: std.mem.Allocator, user: []const u8, key: []const u8, data: []const u8, nopass: bool, persist: c_long) Error!Session {
+pub fn authenticate(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    user: []const u8,
+    key: []const u8,
+    data: []const u8,
+    nopass: bool,
+    persist: c_long,
+    non_interactive: bool,
+) Error!Session {
     const user_z = allocator.dupeZ(u8, user) catch return error.OutOfMemory;
     errdefer allocator.free(user_z);
     const key_z = allocator.dupeZ(u8, key) catch return error.OutOfMemory;
     defer allocator.free(key_z);
     const app = allocator.create(AppState) catch return error.OutOfMemory;
     errdefer allocator.destroy(app);
-    app.* = .{ .io = io, .user = user_z };
+    app.* = .{ .io = io, .user = user_z, .non_interactive = non_interactive };
     const state = allocator.create(PamClient.ConvState) catch return error.OutOfMemory;
     errdefer allocator.destroy(state);
     state.* = .{ .ctx = app, .conv = conversation };
@@ -542,7 +599,7 @@ pub fn authenticate(io: std.Io, allocator: std.mem.Allocator, user: []const u8, 
         const tty_z: [:0]const u8 = tty[0..tty_len :0];
         client.setItem(.{ .tty = tty_z }) catch return error.AuthenticationFailed;
     }
-    var flow = AuthFlow{ .io = io, .client = &client, .user = user_z.ptr, .key = key_z.ptr, .data = data, .persist = persist };
+    var flow = AuthFlow{ .io = io, .client = &client, .app = app, .user = user_z.ptr, .key = key_z.ptr, .data = data, .persist = persist };
     const skip_initial = nopass or flow.persistValid();
     if (skip_initial) {
         try flow.finish(true);
@@ -551,10 +608,9 @@ pub fn authenticate(io: std.Io, allocator: std.mem.Allocator, user: []const u8, 
         defer dir.close();
         var lock_name_buf: [max_name]u8 = undefined;
         const lock_name = try authLockName(io, user, &lock_name_buf);
-        // Recheck persistence only after this TTY's conversation lock is held.
-        // The lock covers PAM conversation/session setup and cache publication,
-        // but is closed before execution.run can fork or exec the command.
-        try coordinateAuthentication(dir.fd, lock_name, 0, &flow);
+        // The lock covers the conversation, session setup and cache publication,
+        // and is released before execution.run can fork or exec.
+        try coordinateAuthentication(dir.fd, lock_name, 0, &flow, !non_interactive);
     }
     return .{ .allocator = allocator, .app = app, .state = state, .client = client };
 }
@@ -572,8 +628,8 @@ pub fn serializeCacheScope(allocator: std.mem.Allocator, context: *const common.
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
     try field(&out, allocator, context.target_name);
-    // The subject kind matters: a group and a user can share a name, and the
-    // authentication requirements of a rule are part of what was authorized.
+    // A group and a user can share a name, and a rule's authentication
+    // requirements are part of what was authorized.
     try field(&out, allocator, if (rule.is_group) "group" else "user");
     try field(&out, allocator, rule.who);
     try field(&out, allocator, rule.as_user);
@@ -602,8 +658,8 @@ pub fn hashBytes(bytes: []const u8) c_ulong {
     return hash;
 }
 
-pub fn buildCacheScope(bytes: []const u8, out: *[32]u8) []const u8 {
-    return std.fmt.bufPrint(out, "{x:0>16}", .{hashBytes(bytes)}) catch unreachable;
+pub fn buildCacheScope(bytes: []const u8, out: *[17]u8) []const u8 {
+    return hexHash(hashBytes(bytes), out);
 }
 
 test "secure cleanup wipes the full allocation capacity" {
@@ -647,6 +703,14 @@ test "persistence username hash is fixed-width lowercase hex" {
     const expected = try std.fmt.bufPrint(&expected_buf, "{x:0>16}", .{hashBytes("alice")});
     try std.testing.expectEqual(@as(usize, 16), got.len);
     try std.testing.expectEqualStrings(expected, got);
+    try std.testing.expectEqual(@as(u8, 0), out[16]);
+
+    // The hand-written formatter must agree with the one it replaced: the value
+    // ends up in a filename.
+    try std.testing.expectEqualStrings("0000000000000000", hexHash(0, &out));
+    try std.testing.expectEqualStrings("ffffffffffffffff", hexHash(std.math.maxInt(u64), &out));
+    try std.testing.expectEqualStrings("00000000deadbeef", hexHash(0xdeadbeef, &out));
+    try std.testing.expectEqualStrings("123456789abcdef0", hexHash(0x123456789abcdef0, &out));
 }
 
 test "persistence hash matches direct C algorithm transcription" {
@@ -824,7 +888,7 @@ test "waiting authentication rechecks persistence after acquiring lock" {
         _ = c.close(result[0]);
         _ = testReadByte(start[0]) catch c._exit(2);
         var flow = TestAuthFlow{ .marker = marker_path.ptr, .result_fd = result[1] };
-        coordinateAuthentication(dir_fd, "shared", c.getuid(), &flow) catch c._exit(3);
+        coordinateAuthentication(dir_fd, "shared", c.getuid(), &flow, true) catch c._exit(3);
         c._exit(0);
     }
     var owner = try AuthLock.openIn(dir_fd, "shared", c.getuid());
@@ -846,8 +910,45 @@ test "authentication lock is released on error path" {
     var marker_buf: [c.PATH_MAX]u8 = undefined;
     const marker_path = try temp.lockPath("absent", &marker_buf);
     var flow = TestAuthFlow{ .marker = marker_path.ptr, .result_fd = -1, .fail = true };
-    try std.testing.expectError(error.AuthenticationFailed, coordinateAuthentication(dir_fd, "error", c.getuid(), &flow));
+    try std.testing.expectError(error.AuthenticationFailed, coordinateAuthentication(dir_fd, "error", c.getuid(), &flow, true));
     var next = try AuthLock.openIn(dir_fd, "error", c.getuid());
     defer next.deinit();
     try std.testing.expect(try next.tryAcquire());
+}
+
+test "a non-interactive invocation refuses to wait behind another conversation" {
+    var temp = try TestLockDir.init(std.testing.allocator);
+    defer temp.deinit(std.testing.allocator);
+    const dir_fd = try temp.openFd();
+    defer _ = c.close(dir_fd);
+    var marker_buf: [c.PATH_MAX]u8 = undefined;
+    const marker_path = try temp.lockPath("absent", &marker_buf);
+
+    var holder = try AuthLock.openIn(dir_fd, "busy", c.getuid());
+    defer holder.deinit();
+    try holder.acquire();
+
+    var flow = TestAuthFlow{ .marker = marker_path.ptr, .result_fd = -1 };
+    try std.testing.expectError(
+        error.PasswordRequired,
+        coordinateAuthentication(dir_fd, "busy", c.getuid(), &flow, false),
+    );
+}
+
+test "an interactive wait is bounded instead of blocking forever" {
+    var temp = try TestLockDir.init(std.testing.allocator);
+    defer temp.deinit(std.testing.allocator);
+    const dir_fd = try temp.openFd();
+    defer _ = c.close(dir_fd);
+
+    var free_lock = try AuthLock.openIn(dir_fd, "free", c.getuid());
+    defer free_lock.deinit();
+    try acquireBounded(&free_lock, 0);
+
+    var holder = try AuthLock.openIn(dir_fd, "held", c.getuid());
+    defer holder.deinit();
+    try holder.acquire();
+    var waiter = try AuthLock.openIn(dir_fd, "held", c.getuid());
+    defer waiter.deinit();
+    try std.testing.expectError(error.AuthenticationCoordinationFailed, acquireBounded(&waiter, auth_lock_poll_ms));
 }

@@ -36,10 +36,7 @@ pub const ParseError = error{
     DuplicateTrailing,
     InvalidKeepenv,
     InvalidSetenv,
-    UnsafeKeepenv,
-    UnsafeSetenv,
     EnvNameTooLong,
-    CallerValueForbidden,
     DuplicateSetenv,
     InvalidPattern,
     MissingDigest,
@@ -115,9 +112,8 @@ pub fn parseDuration(value: []const u8) ParseError!i64 {
     return std.math.mul(i64, number, multiplier) catch error.InvalidDuration;
 }
 
-/// Octal file-creation mask, as written in the policy file. Only octal digits are
-/// accepted so that a decimal-looking value cannot mean something else than it
-/// reads.
+/// Only octal digits are accepted, so a decimal-looking value cannot mean
+/// something other than it reads.
 pub fn parseUmask(value: []const u8) ParseError!u16 {
     if (value.len == 0 or value.len > 4) return error.InvalidUmask;
     for (value) |ch| if (ch < '0' or ch > '7') return error.InvalidUmask;
@@ -130,14 +126,7 @@ fn canonicalizeUser(allocator: std.mem.Allocator, token: []const u8, diag: ?*Dia
     if (std.mem.eql(u8, token, "*")) return allocator.dupe(u8, token);
     const token_z = try allocator.dupeZ(u8, token);
     defer allocator.free(token_z);
-    var end: [*c]u8 = null;
-    c.__errno_location().* = 0;
-    const numeric_uid = c.strtoul(token_z.ptr, &end, 10);
-    const pw = if (c.__errno_location().* == 0 and end != null and end[0] == 0)
-        if (common.uidFromUnsignedLong(numeric_uid)) |uid| c.getpwuid(uid) else null
-    else
-        c.getpwnam(token_z.ptr);
-    const user = pw orelse return fail(diag, error.UnknownUser, token);
+    const user = common.lookupUserZ(token_z) orelse return fail(diag, error.UnknownUser, token);
     return allocator.dupe(u8, std.mem.span(user.*.pw_name));
 }
 
@@ -163,6 +152,7 @@ fn parseRuleLineDiagnostic(allocator: std.mem.Allocator, line: []const u8, diag:
     var nopass = false;
     var nolog = false;
     var safeowner = false;
+    var use_pty = false;
     var umask_value: ?u16 = null;
     var keepenv: [common.max_env_keep]?[]u8 = [_]?[]u8{null} ** common.max_env_keep;
     var keepenv_count: usize = 0;
@@ -191,6 +181,8 @@ fn parseRuleLineDiagnostic(allocator: std.mem.Allocator, line: []const u8, diag:
             nolog = true;
         } else if (std.mem.eql(u8, token, "safeowner")) {
             safeowner = true;
+        } else if (std.mem.eql(u8, token, "pty")) {
+            use_pty = true;
         } else if (std.mem.startsWith(u8, token, "umask=")) {
             umask_value = parseUmask(token[6..]) catch return fail(diag, error.InvalidUmask, token[6..]);
         } else if (std.mem.eql(u8, token, "keepenv")) {
@@ -203,7 +195,6 @@ fn parseRuleLineDiagnostic(allocator: std.mem.Allocator, line: []const u8, diag:
                 if (keepenv_count == common.max_env_keep) return fail(diag, error.TooManyKeepenv, null);
                 if (name.len > util.max_env_name_len) return fail(diag, error.EnvNameTooLong, name);
                 if (!util.validEnvName(name)) return fail(diag, error.InvalidKeepenv, name);
-                if (!util.isSafeKeepenvName(name)) return fail(diag, error.UnsafeKeepenv, name);
                 keepenv[keepenv_count] = try allocator.dupe(u8, name);
                 keepenv_count += 1;
             }
@@ -231,9 +222,6 @@ fn parseRuleLineDiagnostic(allocator: std.mem.Allocator, line: []const u8, diag:
                 }
                 if (name.len > util.max_env_name_len) return fail(diag, error.EnvNameTooLong, name);
                 if (!util.validEnvName(name)) return fail(diag, error.InvalidSetenv, name);
-                if (util.isForbiddenEnvName(name)) return fail(diag, error.UnsafeSetenv, name);
-                if ((action == .copy or action == .copy_from) and util.isCallerValueForbiddenName(name))
-                    return fail(diag, error.CallerValueForbidden, name);
                 if (action == .copy_from) {
                     const source = value.?[1..];
                     if (source.len > util.max_env_name_len) return fail(diag, error.EnvNameTooLong, source);
@@ -270,6 +258,7 @@ fn parseRuleLineDiagnostic(allocator: std.mem.Allocator, line: []const u8, diag:
         .is_group = is_group,
         .as_user = canonical_target,
         .safeowner = safeowner,
+        .pty = use_pty,
         .umask = umask_value,
         .nopass = nopass,
         .nolog = nolog,
@@ -300,8 +289,7 @@ fn parseRuleLineDiagnostic(allocator: std.mem.Allocator, line: []const u8, diag:
                     return rule;
                 }
                 if (rule.argc == common.max_argc) return fail(diag, error.TooManyArguments, null);
-                // "..." accepts any further arguments. It must be the last
-                // matcher; a literal "..." argument is written "\...".
+                // Must be the last matcher; a literal "..." is written "\...".
                 if (std.mem.eql(u8, arg, "...")) {
                     if (rule.trailing) return fail(diag, error.DuplicateTrailing, null);
                     rule.trailing = true;
@@ -320,8 +308,8 @@ fn parseRuleLineDiagnostic(allocator: std.mem.Allocator, line: []const u8, diag:
             if (rule.deny_cmd != null) return fail(diag, error.DuplicateDenyCommand, null);
             const denied = (tokens.next() catch return fail(diag, error.MissingDenyCommand, null)) orelse
                 return fail(diag, error.MissingDenyCommand, null);
-            // A relative denycmd could never match: elev resolves the invoked
-            // command to an absolute path before consulting policy.
+            // The invoked command is resolved to an absolute path before policy is
+            // consulted, so a relative denycmd could never match.
             if (denied.len == 0 or denied[0] != '/') return fail(diag, error.AbsolutePathRequired, denied);
             rule.deny_cmd = try allocator.dupe(u8, denied);
         } else {
@@ -470,10 +458,7 @@ fn reportParseError(lineno: usize, diag: Diagnostic) void {
             std.debug.print(prefix ++ "invalid setenv name: {s}\n", .{ lineno, value })
         else
             std.debug.print(prefix ++ "setenv requires a braced list\n", .{lineno}),
-        error.UnsafeKeepenv => std.debug.print(prefix ++ "unsafe keepenv name: {s}\n", .{ lineno, diag.value.? }),
-        error.UnsafeSetenv => std.debug.print(prefix ++ "unsafe setenv target: {s}\n", .{ lineno, diag.value.? }),
         error.EnvNameTooLong => std.debug.print(prefix ++ "environment name too long: {s}\n", .{ lineno, diag.value.? }),
-        error.CallerValueForbidden => std.debug.print(prefix ++ "setenv target may only take a literal value: {s}\n", .{ lineno, diag.value.? }),
         error.DuplicateSetenv => std.debug.print(prefix ++ "duplicate setenv block\n", .{lineno}),
         error.InvalidPattern => std.debug.print(prefix ++ "invalid argument pattern: {s}\n", .{ lineno, diag.value.? }),
         error.MissingDigest => std.debug.print(prefix ++ "digest requires sha256:<64 hex>\n", .{lineno}),
@@ -516,9 +501,7 @@ pub fn parseConfig(allocator: std.mem.Allocator, path: []const u8) ConfigError!R
     return list;
 }
 
-/// Record the filesystem identity of every command a rule can forbid. Doing it
-/// once, up front, keeps rule matching free of filesystem access while still
-/// letting a denial recognize the same file reached under another name.
+/// Done once, up front, so rule matching stays free of filesystem access.
 pub fn resolveDenyIdentities(rules: *RuleList) void {
     for (rules.items.items) |*rule| {
         if (rule.deny_cmd) |denied| rule.deny_cmd_id = common.fileId(denied);
@@ -558,8 +541,8 @@ pub fn matchRule(rule: *const common.Rule, context: *const common.Context) bool 
     if (!std.mem.eql(u8, rule.as_user, "*") and !std.mem.eql(u8, rule.as_user, context.target_name)) return false;
     if (context.command.len == 0) return false;
     const invoked = context.command[0];
-    // A denial also fires when the invoked path is merely another name for the
-    // forbidden file; a permission still requires the exact configured path.
+    // A denial also fires for another name of the forbidden file; a permission
+    // still requires the exact configured path.
     if (rule.deny_cmd) |denied| {
         if (std.mem.eql(u8, denied, invoked)) return false;
         if (sameFile(rule.deny_cmd_id, context.command_id)) return false;
@@ -569,8 +552,6 @@ pub fn matchRule(rule: *const common.Rule, context: *const common.Context) bool 
         if (!command_match and rule.rule_type == .deny)
             command_match = sameFile(rule.cmd_id, context.command_id);
         if (!command_match) return false;
-        // Without "..." the argument count must match exactly; with it the
-        // matchers constrain only the leading arguments.
         if (rule.trailing) {
             if (context.command.len < rule.argc + 1) return false;
         } else {
@@ -602,6 +583,17 @@ test "parse and match an exact command rule" {
 
     const command = [_][]const u8{ "/usr/bin/id", "-u" };
     const context = common.Context{ .user = "root", .target_name = "root", .command = &command };
+    try std.testing.expect(matchRule(&rule, &context));
+}
+
+test "broad authorization does not special-case destructive operands" {
+    const allocator = std.testing.allocator;
+    var rule = (try parseRuleLine(allocator, "permit alice as root")).?;
+    defer rule.deinit(allocator);
+
+    // Matching only: this command is never executed.
+    const command = [_][]const u8{ "/usr/bin/rm", "-rf", "/" };
+    const context = common.Context{ .user = "alice", .target_name = "root", .command = &command };
     try std.testing.expect(matchRule(&rule, &context));
 }
 
@@ -654,9 +646,11 @@ test "cmd and denycmd cannot be combined on one rule" {
     try std.testing.expectEqualStrings("/usr/bin/rm", rule.deny_cmd.?);
 }
 
-test "comments and unsafe environment entries" {
+test "comments and explicit keepenv accept valid bounded names" {
     try std.testing.expect((try parseRuleLine(std.testing.allocator, " # comment")) == null);
-    try std.testing.expectError(error.UnsafeKeepenv, parseRuleLine(std.testing.allocator, "permit keepenv {PATH} alice as root cmd /usr/bin/id"));
+    var rule = (try parseRuleLine(std.testing.allocator, "permit keepenv {PATH,LD_PRELOAD,PYTHONPATH} root as root")).?;
+    defer rule.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 3), rule.keepenv_count);
 }
 
 test "setenv parses all forms and remains owned by the matched rule" {
@@ -679,14 +673,20 @@ test "setenv parses all forms and remains owned by the matched rule" {
     try std.testing.expectEqualStrings("PATH", rule.setenv[2].?.name);
 }
 
-test "setenv defaults empty and rejects invalid, unsafe, and duplicate blocks" {
+test "setenv defaults empty and rejects invalid names and duplicate blocks" {
     var rule = (try parseRuleLine(std.testing.allocator, "permit root as root")).?;
     defer rule.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 0), rule.setenv_count);
     try std.testing.expectError(error.InvalidSetenv, parseRuleLine(std.testing.allocator, "permit setenv {1BAD=x} root as root"));
     try std.testing.expectError(error.InvalidSetenv, parseRuleLine(std.testing.allocator, "permit setenv {OK=$1BAD} root as root"));
     try std.testing.expectError(error.InvalidSetenv, parseRuleLine(std.testing.allocator, "permit setenv {-} root as root"));
-    try std.testing.expectError(error.UnsafeSetenv, parseRuleLine(std.testing.allocator, "permit setenv {LD_PRELOAD=x} root as root"));
+    var ld_rule = (try parseRuleLine(std.testing.allocator, "permit setenv {LD_PRELOAD=x,LD_LIBRARY_PATH,-LD_AUDIT,LD_DEBUG=$DISPLAY} root as root")).?;
+    defer ld_rule.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 4), ld_rule.setenv_count);
+    try std.testing.expectEqual(common.SetenvAction.literal, ld_rule.setenv[0].?.action);
+    try std.testing.expectEqual(common.SetenvAction.copy, ld_rule.setenv[1].?.action);
+    try std.testing.expectEqual(common.SetenvAction.remove, ld_rule.setenv[2].?.action);
+    try std.testing.expectEqual(common.SetenvAction.copy_from, ld_rule.setenv[3].?.action);
     try std.testing.expectError(error.DuplicateSetenv, parseRuleLine(std.testing.allocator, "permit setenv {A=x} setenv {B=y} root as root"));
 }
 
@@ -705,18 +705,17 @@ test "denycmd requires an absolute path to be able to match" {
     try std.testing.expectEqualStrings("/usr/bin/rm", rule.deny_cmd.?);
 }
 
-test "environment names are length bounded and caller copies are restricted" {
+test "environment names stay bounded while all setenv actions are accepted" {
     const allocator = std.testing.allocator;
     const long = "LC_" ++ ("X" ** (util.max_env_name_len + 1));
     try std.testing.expectError(error.EnvNameTooLong, parseRuleLine(allocator, "permit keepenv {" ++ long ++ "} root as root"));
     try std.testing.expectError(error.EnvNameTooLong, parseRuleLine(allocator, "permit setenv {" ++ long ++ "=x} root as root"));
-    try std.testing.expectError(error.CallerValueForbidden, parseRuleLine(allocator, "permit setenv {PATH} root as root"));
-    try std.testing.expectError(error.CallerValueForbidden, parseRuleLine(allocator, "permit setenv {PATH=$OTHER} root as root"));
-    try std.testing.expectError(error.CallerValueForbidden, parseRuleLine(allocator, "permit setenv {HOME} root as root"));
-
-    var literal = (try parseRuleLine(allocator, "permit setenv {PATH=/rule/bin} root as root")).?;
-    defer literal.deinit(allocator);
-    try std.testing.expectEqual(common.SetenvAction.literal, literal.setenv[0].?.action);
+    var broad = (try parseRuleLine(allocator, "permit setenv {PATH HOME=$OTHER -DYLD_INSERT_LIBRARIES PYTHONPATH=/tmp/python} root as root")).?;
+    defer broad.deinit(allocator);
+    try std.testing.expectEqual(common.SetenvAction.copy, broad.setenv[0].?.action);
+    try std.testing.expectEqual(common.SetenvAction.copy_from, broad.setenv[1].?.action);
+    try std.testing.expectEqual(common.SetenvAction.remove, broad.setenv[2].?.action);
+    try std.testing.expectEqual(common.SetenvAction.literal, broad.setenv[3].?.action);
 }
 
 test "trailing ellipsis accepts further arguments and only at the end" {

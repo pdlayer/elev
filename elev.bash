@@ -10,14 +10,14 @@ _elev() {
     fi
 
     case "$prev" in
-        -u)
+        -u|--user)
             COMPREPLY=( $(compgen -u -- "$cur") )
             return 0
             ;;
     esac
 
     if [[ "$cur" == -* ]]; then
-        COMPREPLY=( $(compgen -W "-u -v -h -k --version --help --reset-timestamp" -- "$cur") )
+        COMPREPLY=( $(compgen -W "-u -n -v -h -k -K --user --non-interactive --version --help --reset-timestamp --reset-all-timestamps" -- "$cur") )
         return 0
     fi
 
@@ -27,7 +27,7 @@ _elev() {
             cmd_idx=$i
             break
         fi
-        if [[ ${words[i]} == -u ]]; then
+        if [[ ${words[i]} == -u || ${words[i]} == --user ]]; then
             ((i++))
         fi
     done

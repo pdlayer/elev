@@ -1,4 +1,4 @@
-.TH ELEV 7 "2026-04-20" "1.0.0" "elev Security Notes"
+.TH ELEV 7 "2026-08-15" "1.0.0" "elev Security Notes"
 .SH NAME
 elev \- security model and operational notes
 .SH DESCRIPTION
@@ -11,8 +11,10 @@ restrictions, namespaces, seccomp, or broader application sandboxing, use tools
 built for that job such as \fBbwrap\fR(1).
 .SH SECURITY MODEL
 .IP \(bu 3
-Policy is read from a root-owned configuration file and rejected if the path or
-opened file is insecure.
+Policy parsing starts only after every configuration-path directory and the
+regular configuration file have been opened without following symbolic links,
+verified as root-owned and not writable by group or others, and checked for an
+identity change while opening.
 .IP \(bu 3
 Authentication is delegated to PAM.
 .IP \(bu 3
@@ -26,9 +28,11 @@ Authentication persistence is limited to real TTY sessions, stored in a
 root-owned runtime directory, and scoped to the target user, matched rule, and
 command line. Bare \fBpersist\fR rules default to 5 minutes.
 .IP \(bu 3
-The command elev was asked to run is resolved to a single absolute path before
-policy is consulted, and that same path is what gets executed. There is no
-second \fBPATH\fR lookup and no second name resolution after the decision.
+Before policy is consulted, elev attempts to resolve the requested command using
+its fixed \fBPATH\fR or the current directory and textually normalizes path
+components. On success, that result is matched, logged, and executed. Resolution
+failure retains the original spelling; an unresolved bare name can consequently
+undergo a later \fBexecvpe\fR(3) lookup after the same fixed \fBPATH\fR is installed.
 .IP \(bu 3
 Descriptors 0, 1 and 2 are guaranteed to be open before elev opens anything
 else, so a caller cannot arrange for a privileged file to become elev's standard
@@ -49,6 +53,9 @@ A terminating or stopping signal never leaves the terminal in the state elev put
 it in: the signal is recorded, echo and the saved line discipline are restored,
 and only then does the signal take effect. Signals that arrive while the command
 runs are forwarded to it.
+.IP \(bu 3
+A rule may put the command on its own pseudo-terminal, so that the caller keeps
+no descriptor for a terminal a privileged process reads from.
 .SH NON-GOALS
 .IP \(bu 3
 \fBelev\fR does not try to sandbox the program you allowed.
@@ -81,9 +88,14 @@ refuse a command that its own group or anyone else could rewrite, and it needs n
 maintenance after package upgrades. Use it on anything under
 \fI/usr/local\fR or an operator-managed directory.
 .IP \(bu 3
-Set \fBumask=\fR on rules whose command creates files that other users must not
-be able to modify. Without it the caller's mask is honoured, tightened to at
-least \fB022\fR.
+Without \fBumask=\fR, the command mask is exactly \fB022\fR, independent of
+the caller. An explicit value is also used exactly.
+.IP \(bu 3
+Add \fBpty\fR to rules that run interactive programs on a shared terminal. It
+closes the terminal-hijacking surface, at the cost of an extra layer between the
+command and the caller's terminal: elev relays bytes and window size changes, and
+the caller's terminal is in raw mode while the command runs. It is skipped when
+the caller has no terminal of their own, since there is then nothing to isolate.
 .IP \(bu 3
 A \fBdigest\fR rule verifies the bytes of an opened executable and on Linux
 executes that same descriptor, avoiding a hash-then-reopen race.  The file must
@@ -101,28 +113,30 @@ Treat \fBnopass\fR as a strong trust decision.
 .IP \(bu 3
 Use \fBnolog\fR only when successful command audit entries are intentionally unwanted. It does not suppress denials, authentication failures, TTY requirements, execution failures, or other security events.
 .IP \(bu 3
-Use \fBkeepenv\fR sparingly; only \fBTERM\fR, \fBLANG\fR, \fBLANGUAGE\fR, and
-\fBLC_\fR locale variables can be preserved, and their values must be printable
-ASCII without \fB/\fR or \fB%\fR.
+Treat \fBkeepenv\fR and \fBsetenv\fR as authoritative administrator policy.
+They accept every valid bounded environment name and can deliberately expose
+loader, interpreter, path-search, identity, or other unsafe process behavior.
+Explicit copied values have only neutral size and representation bounds. Literal
+\fBsetenv\fR values are not passed through that value checker and the parser sets
+no separate value-length or safety-character limit. This is separate from
+automatic unrequested TERM and PAM environment import, which keep the narrow
+TERM/locale name and value filters. A referenced setenv source is read from the
+unchanged caller environment, never from an earlier setenv result.
 .IP \(bu 3
-Treat \fBsetenv\fR as a privileged final overlay.  It can override the secure
-\fBPATH\fR and target identity defaults, but only with literal values: copying
-the caller's \fBPATH\fR, \fBHOME\fR, \fBSHELL\fR, or editor and pager variables
-into the privileged environment is rejected outright.  elev also rejects loader
-and language/runtime injection targets such as \fBLD_*\fR, \fBDYLD_*\fR,
-\fBPYTHON*\fR, \fBRUBY*\fR, \fBSHELLOPTS\fR, \fBPS4\fR, and \fBOPENSSL_CONF\fR.
-A referenced source is read from the unchanged caller environment, never from an
-earlier \fBsetenv\fR result.
-.IP \(bu 3
-Prefer exact command paths in rules. A bare command name at invocation time is
-resolved through \fBelev\fR's fixed secure \fBPATH\fR before the policy decision,
-so a \fBcmd\fR rule matches it, and the resolved path is the one executed.
+Prefer exact command paths in rules. A bare command name is looked up through
+\fBelev\fR's fixed \fBPATH\fR before the policy decision; when found, a
+\fBcmd\fR rule can match the resolved path. If it is not found, the bare spelling
+is retained and normally does not match an absolute \fBcmd\fR rule.
 .IP \(bu 3
 Do not grant shells or interpreters unless you intend to grant their full power.
 .SH OPERATIONS
 .IP \(bu 3
 Install the binary setuid root and keep the configuration tree owned by root and
-unwritable by group or others.
+unwritable by group or others. Review broad keepenv and setenv grants as direct
+administrator authorization of the resulting process environment; elev does not
+second-guess such policy with variable-name blacklists. Remember that a setuid
+dynamic loader may strip some incoming variables before elev starts, while a
+literal or copy-from assignment can reconstruct them for the target program.
 .IP \(bu 3
 Review PAM policy in \fI/etc/pam.d/elev\fR for the local platform. Linux,
 FreeBSD, NetBSD, OpenBSD, and macOS may require different PAM stack entries.

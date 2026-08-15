@@ -16,18 +16,13 @@ pub const config_path = "/etc/elev/conf";
 pub const run_path = "/var/run/elev";
 pub const safe_path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 pub const default_persist_seconds: c_long = 300;
-/// Bits elev forces into the command's file-creation mask when policy does not
-/// state one, so that a caller cannot make a privileged command produce
-/// group- or world-writable files.
-pub const default_umask_floor: u16 = 0o022;
 pub const max_argc: usize = 64;
 pub const max_env_keep: usize = 64;
 pub const max_setenv: usize = 64;
 pub const max_path: usize = 4096;
 
-/// Filesystem identity of an executable. Policy comparison uses it in addition
-/// to the textual path so that a symbolic link or an alternate spelling of the
-/// same file cannot slip past a deny rule.
+/// Compared alongside the textual path so that a symbolic link or another
+/// spelling cannot slip past a deny rule.
 pub const FileId = struct {
     dev: c.dev_t,
     ino: c.ino_t,
@@ -37,8 +32,6 @@ pub const FileId = struct {
     }
 };
 
-/// Identity of a regular file, following symbolic links. Null when the path
-/// does not resolve to a regular file.
 pub fn fileIdZ(path: [*:0]const u8) ?FileId {
     var st: c.struct_stat = undefined;
     if (c.stat(path, &st) != 0) return null;
@@ -61,9 +54,8 @@ fn isExecutableFileZ(path: [*:0]const u8) bool {
     return (st.st_mode & (c.S_IXUSR | c.S_IXGRP | c.S_IXOTH)) != 0;
 }
 
-/// Collapse duplicate separators and resolve "." and ".." textually, without
-/// touching the filesystem. Symbolic links are deliberately preserved so that a
-/// policy naming a symlinked path keeps working.
+/// Symbolic links are deliberately preserved, so a policy naming a symlinked
+/// path keeps working.
 pub fn canonicalizeAbsolute(allocator: std.mem.Allocator, path: []const u8) std.mem.Allocator.Error![]u8 {
     var parts = std.ArrayList([]const u8).empty;
     defer parts.deinit(allocator);
@@ -86,10 +78,9 @@ pub fn canonicalizeAbsolute(allocator: std.mem.Allocator, path: []const u8) std.
     return out.toOwnedSlice(allocator);
 }
 
-/// Turn the command as typed into the absolute path elev will actually execute,
-/// performing the bare-name search through elev's own secure PATH instead of
-/// leaving it to the child's exec. Policy therefore compares the same path that
-/// runs. Unresolvable names are returned unchanged so that exec reports them.
+/// Resolved here rather than by the child's exec, so that policy compares the
+/// path that actually runs. Unresolvable names are returned unchanged for exec
+/// to report.
 pub fn resolveCommandPath(allocator: std.mem.Allocator, name: []const u8) std.mem.Allocator.Error![]u8 {
     if (name.len == 0) return allocator.dupe(u8, name);
     if (name[0] == '/') return canonicalizeAbsolute(allocator, name);
@@ -129,21 +120,15 @@ pub const Rule = struct {
     as_user: []u8,
     cmd: ?[]u8 = null,
     deny_cmd: ?[]u8 = null,
-    /// Filesystem identity of `cmd` and `deny_cmd`, filled in after parsing for
-    /// the rules that can forbid a command. Only ever used to widen a denial.
+    /// Only ever used to widen a denial, never a permission.
     cmd_id: ?FileId = null,
     deny_cmd_id: ?FileId = null,
     args: [max_argc]?[]u8 = [_]?[]u8{null} ** max_argc,
     argc: usize = 0,
-    /// `...` was given after the argument matchers: any further arguments are
-    /// accepted, and the matchers only constrain the leading ones.
     trailing: bool = false,
     digest: ?[32]u8 = null,
-    /// Refuse to run the command unless the file and its directory are owned by
-    /// root and unwritable by anyone else.
     safeowner: bool = false,
-    /// File-creation mask for the command, masked to 0o777 during parsing. Null
-    /// means the built-in default.
+    pty: bool = false,
     umask: ?u16 = null,
     nopass: bool = false,
     nolog: bool = false,
@@ -170,10 +155,8 @@ pub const Rule = struct {
 
 pub const ContextError = error{ CurrentUserLookupFailed, GroupsLookupFailed, UnknownTargetUser, OutOfMemory };
 
-/// Audit channel. Every message is bound to elev's own identity and the
-/// authorization facility, and caller-controlled bytes are escaped and passed as
-/// a "%s" argument so a command line can neither forge a log line nor be read as
-/// a format string.
+/// Caller-controlled bytes are escaped and passed as a "%s" argument, so a
+/// command line can neither forge a log line nor be read as a format string.
 pub const audit = struct {
     const max_message: usize = 2048;
 
@@ -189,8 +172,8 @@ pub const audit = struct {
         detail: ?[]const u8 = null,
     };
 
-    /// Must run before anything else can reach syslog, otherwise the identity
-    /// falls back to a caller-chosen argv[0] and the user facility.
+    /// Must run before anything else can reach syslog, or the identity falls back
+    /// to a caller-chosen argv[0] and the user facility.
     pub fn open() void {
         c.openlog("elev", c.LOG_PID | c.LOG_NDELAY, c.LOG_AUTHPRIV);
     }
@@ -232,8 +215,7 @@ pub const audit = struct {
         c.syslog(priority, "%s", out.finish().ptr);
     }
 
-    /// Name of the controlling terminal without the "/dev/" prefix, or null when
-    /// the caller has none.
+    /// Name of the controlling terminal without the "/dev/" prefix.
     pub fn ttyName(buf: []u8) ?[]const u8 {
         var fd: std.posix.fd_t = 0;
         var opened = false;
@@ -308,18 +290,15 @@ pub const audit = struct {
     };
 };
 
-/// Signal bookkeeping shared by the password prompt and the command wait loop.
-///
-/// Both leave the terminal in a modified state for a while: the prompt turns
-/// echo off, and a child command may reconfigure the line discipline. A
-/// default-disposition signal would kill elev before either is undone, leaving
-/// the caller with an unusable terminal. Handlers therefore only record the
-/// signal, and optionally forward it to the child; the normal cleanup path still
-/// runs, and the caller decides whether to re-raise.
+/// The prompt turns echo off and a command may reconfigure the line discipline,
+/// so a terminating signal must not kill elev before that is undone. Handlers
+/// only record the signal and forward it to the child; the caller decides whether
+/// to re-raise it afterwards.
 pub const signals = struct {
     pub const Sig = std.posix.SIG;
 
     pub const on_wait = [_]Sig{ .INT, .QUIT, .TERM, .HUP };
+    pub const on_wait_pty = [_]Sig{ .INT, .QUIT, .TERM, .HUP, .WINCH };
     pub const on_prompt = [_]Sig{ .INT, .QUIT, .TERM, .HUP, .TSTP };
 
     /// Zero is not a valid signal number, so it doubles as "nothing pending".
@@ -352,8 +331,7 @@ pub const signals = struct {
         for (list) |signo| apply(signo, std.posix.SIG.DFL);
     }
 
-    /// Deliver signals that arrive while waiting to the child as well, so that
-    /// terminating elev terminates the command it started.
+    /// Deliver signals that arrive while waiting to the child as well.
     pub fn forwardTo(pid: i32) void {
         forward_pid.store(pid, .monotonic);
     }
@@ -369,9 +347,7 @@ pub const signals = struct {
         return signo == .TSTP or signo == .TTIN or signo == .TTOU;
     }
 
-    /// Re-deliver a recorded signal with its default disposition once the caller
-    /// has restored the state it owned. For a stop signal this suspends the
-    /// process and returns after it is resumed.
+    /// For a stop signal this suspends the process and returns after it resumes.
     pub fn reraise(signo: Sig) void {
         apply(signo, std.posix.SIG.DFL);
         std.posix.raise(signo) catch {};
@@ -382,9 +358,32 @@ pub fn uidFromUnsignedLong(value: c_ulong) ?c.uid_t {
     return std.math.cast(c.uid_t, value);
 }
 
-/// Owned Zig equivalent of C's `struct context`. `target_user` borrows the
-/// command-line storage; the command vector, the resolved command path, and all
-/// passwd/group results are copied.
+fn allDigits(text: []const u8) bool {
+    if (text.len == 0) return false;
+    for (text) |ch| {
+        if (!std.ascii.isDigit(ch)) return false;
+    }
+    return true;
+}
+
+/// A name, a decimal user id, or a decimal user id with a leading '#'. Only a
+/// plain digit sequence counts as an id, so no sign, whitespace or empty string
+/// is silently read as user 0.
+pub fn lookupUserZ(spec: [:0]const u8) ?*c.struct_passwd {
+    const explicit_id = spec.len > 1 and spec[0] == '#';
+    const numeric: [:0]const u8 = if (explicit_id) spec[1..] else spec;
+    if (allDigits(numeric)) {
+        const parsed = std.fmt.parseInt(c_ulong, numeric, 10) catch return null;
+        const uid = uidFromUnsignedLong(parsed) orelse return null;
+        return c.getpwuid(uid);
+    }
+    // '#' introduces an id and is never part of a name.
+    if (explicit_id) return null;
+    return c.getpwnam(spec.ptr);
+}
+
+/// `target_user` borrows the command-line storage; the command vector, the
+/// resolved command path, and all passwd/group results are copied.
 pub const Context = struct {
     user: []const u8,
     uid: c.uid_t = 0,
@@ -399,7 +398,6 @@ pub const Context = struct {
     target_shell: []const u8 = "/bin/sh",
     /// Argument vector whose first element is the resolved absolute path.
     command: []const []const u8,
-    /// Identity of the resolved command, when it names a regular file.
     command_id: ?FileId = null,
     owned_command: []const []const u8 = &.{},
     owned_command_path: []const u8 = &.{},
@@ -452,14 +450,7 @@ pub const Context = struct {
 
         const target_z = try allocator.dupeZ(u8, target_user);
         defer allocator.free(target_z);
-        var end: [*c]u8 = null;
-        c.__errno_location().* = 0;
-        const numeric_uid = c.strtoul(target_z.ptr, &end, 10);
-        const pw = if (c.__errno_location().* == 0 and end != null and end[0] == 0)
-            if (uidFromUnsignedLong(numeric_uid)) |uid| c.getpwuid(uid) else null
-        else
-            c.getpwnam(target_z.ptr);
-        const target = pw orelse return error.UnknownTargetUser;
+        const target = lookupUserZ(target_z) orelse return error.UnknownTargetUser;
         result.target_uid = target.*.pw_uid;
         result.target_gid = target.*.pw_gid;
         result.target_name = try allocator.dupeZ(u8, std.mem.span(target.*.pw_name));
@@ -489,6 +480,26 @@ test "numeric UIDs are checked before conversion to uid_t" {
     try std.testing.expectEqual(uid_max, uidFromUnsignedLong(@intCast(uid_max)).?);
     if (@bitSizeOf(c_ulong) > @bitSizeOf(c.uid_t))
         try std.testing.expect(uidFromUnsignedLong(@as(c_ulong, @intCast(uid_max)) + 1) == null);
+}
+
+test "a user specification accepts a name, an id, and a hash prefixed id" {
+    const root_by_name = lookupUserZ("root") orelse return error.SkipZigTest;
+    try std.testing.expectEqual(@as(c.uid_t, 0), root_by_name.*.pw_uid);
+    const root_by_id = lookupUserZ("0") orelse return error.SkipZigTest;
+    try std.testing.expectEqual(@as(c.uid_t, 0), root_by_id.*.pw_uid);
+    const root_by_hash = lookupUserZ("#0") orelse return error.SkipZigTest;
+    try std.testing.expectEqual(@as(c.uid_t, 0), root_by_hash.*.pw_uid);
+
+    // Nothing but a plain digit sequence may resolve to an id.
+    try std.testing.expect(lookupUserZ("") == null);
+    try std.testing.expect(lookupUserZ(" 0") == null);
+    try std.testing.expect(lookupUserZ("+0") == null);
+    try std.testing.expect(lookupUserZ("-0") == null);
+    try std.testing.expect(lookupUserZ("#") == null);
+    try std.testing.expect(lookupUserZ("#root") == null);
+    try std.testing.expect(lookupUserZ("##0") == null);
+    try std.testing.expect(lookupUserZ("0x0") == null);
+    try std.testing.expect(lookupUserZ("99999999999999999999") == null);
 }
 
 test "absolute paths are canonicalized textually" {

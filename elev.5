@@ -1,17 +1,17 @@
-.TH ELEV 5 "2026-04-20" "1.0.0" "elev Configuration Manual"
+.TH ELEV 5 "2026-08-15" "1.0.0" "elev Configuration Manual"
 .SH NAME
 /etc/elev/conf \- configuration file for elev
 .SH DESCRIPTION
 The \fB/etc/elev/conf\fR file defines the security policies for the \fBelev\fR(1) utility. It determines which users are allowed to execute commands as other users and under what conditions.
 
-.SH SECURITY REQUIREMENTS
-To prevent unauthorized access, \fBelev\fR enforces strict security checks on the configuration file:
+.SH CONFIGURATION FILE CHECKS
+Before parsing the policy, \fBelev\fR checks the configuration path component by component:
 .IP \(bu 3
-The file must be owned by \fBroot\fR.
+The configuration file must be a regular file owned by \fBroot\fR and not writable by group or others.
 .IP \(bu 3
-The file must not be writable by group or others (recommended permissions: \fB0600\fR or \fB0644\fR).
+Every directory component in the path must be owned by \fBroot\fR and not writable by group or others.
 .IP \(bu 3
-The directory containing the file (\fB/etc/elev/\fR) must also be owned by \fBroot\fR and not writable by others.
+Symbolic links in the configuration path are rejected, as is a component whose identity changes while it is being opened.
 
 .SH SYNTAX
 The file consists of rules, one per line. Empty lines and lines starting with \fB#\fR or \fB//\fR are ignored.
@@ -53,12 +53,23 @@ pathname.  The check does not extend to every parent directory of the command, s
 a policy that points into a directory tree an unprivileged user controls is still
 a policy mistake.
 .TP
+\fBpty\fR
+Run the command on its own pseudo-terminal instead of the caller's.  Without it,
+the caller keeps a descriptor for the very terminal a privileged process reads
+from, which is the classic terminal-hijacking surface; with it, the command gets
+its own session and controlling terminal and elev copies bytes between the two,
+keeping the window size in step.  The caller's terminal is switched to raw mode
+for the duration, so the line discipline that matters is the command's own.  If
+the caller has no terminal, or standard input, output and error are not all
+terminals, there is nothing to isolate and the command runs directly; if a
+pseudo-terminal is requested but cannot be allocated, elev refuses to run the
+command.  Programs that need the real terminal device, or that would be confused
+by an extra layer, should not be given this option.
+.TP
 \fBumask=\fR\fImask\fR
 File-creation mask for the command, written in octal (for example
 \fBumask=027\fR).  The value is used exactly as given, in both directions.
-Without this option the caller's own mask is preserved but forced to at least
-\fB022\fR, so that a caller cannot make a privileged command create group- or
-world-writable files by relaxing their mask first.
+Without this option the mask is exactly \fB022\fR, independent of the caller.
 .TP
 \fBpersist\fR[\fB=\fR\fIduration\fR]
 Enable authentication caching. After a successful login, the user won't be prompted for a password for the specified \fIduration\fR.
@@ -75,46 +86,38 @@ The default runtime directory is \fB/var/run/elev\fR, but distributors may
 override it at build time.
 .TP
 \fBkeepenv {\fR\fIVARS\fR\fB}\fR
-Allows preserving specific environment variables from the user's session. \fIVARS\fR is a comma-separated list.
-Only a small safe set is accepted: \fBTERM\fR, \fBLANG\fR, \fBLANGUAGE\fR, and variables whose names start with \fBLC_\fR. Any other name is rejected as a configuration error.
-Names longer than 128 bytes are rejected as well.
-Preserved values are filtered too: they must be printable ASCII of at most 1024
-bytes and may not contain \fB/\fR or \fB%\fR.  These variables select locale and
-terminfo data in the privileged child, which is no longer an AT_SECURE process
-once the target identity has been assumed, so a value that could name a file is
-dropped as if the variable were unset.  The same filter applies to variables
-exported by PAM modules.
+Preserve the named variables from the original invoking environment. \fIVARS\fR
+is a comma-separated list. Every syntactically valid environment name of at
+most 128 bytes is accepted; this is explicit administrator policy, including
+names that affect loaders, interpreters, file lookup, or runtime behavior.
+Copied values have a representation bound of 4096 bytes. Slashes, percent
+signs, and control bytes are not policy filters. An absent or overlong copied
+value is left unset.
+.PP
+This does not widen automatic imports. Unrequested \fBTERM\fR and PAM-provided
+TERM, LANG, LANGUAGE, and LC_* values remain subject to the narrow 1024-byte
+printable ASCII filter that rejects \fB/\fR, \fB%\fR, and control bytes. PAM
+cannot introduce other names.
 .TP
 \fBsetenv {\fR [\fIVAR\fR ...] [\fIVAR=value\fR ...] \fB}\fR
-Apply a final rule-controlled environment overlay after the default, PAM, and
-\fBkeepenv\fR environment has been constructed.  A bare \fIVAR\fR copies it
-from the original invoking environment if present; \fB-\fR\fIVAR\fR removes
-it; \fIVAR\fR\fB=\fR\fIvalue\fR sets a literal value (including the empty
-value); and \fIVAR\fR\fB=$\fR\fIOTHER\fR copies \fIOTHER\fR from the
-unchanged original invoking environment.  If that source is absent, the target
-is removed.  The dollar-sign form is recognized only when \fB$\fR is the first
-character of the value; for example, \fBX=x$Y\fR is literal.  At most one
-\fBsetenv\fR block is allowed per rule.
+Apply a final rule-controlled environment overlay after defaults, PAM, and
+\fBkeepenv\fR. A bare \fIVAR\fR copies it from the unchanged original invoking
+environment; \fB-\fR\fIVAR\fR removes it; \fIVAR\fB=\fR\fIvalue\fR assigns a
+literal, including an empty value; and \fIVAR\fB=$\fR\fIOTHER\fR copies another
+original variable. If a copy source is absent or exceeds the neutral 4096-byte
+representation bound, the target is removed. The dollar form is recognized only
+when \fB$\fR begins the value, so \fBX=x$Y\fR is literal.
 .PP
-Target and referenced source names must be valid environment variable names of
-at most 128 bytes.
-\fBsetenv\fR may deliberately override defaults such as \fBPATH\fR,
-\fBHOME\fR, \fBUSER\fR, \fBLOGNAME\fR, and \fBSHELL\fR, but only with a literal
-value.  Copying the caller's value into one of them is rejected as a
-configuration error, because those variables decide which files and helper
-programs the privileged command reaches; the affected targets are \fBPATH\fR,
-\fBHOME\fR, \fBSHELL\fR, \fBUSER\fR, \fBLOGNAME\fR, \fBEDITOR\fR, \fBVISUAL\fR,
-\fBPAGER\fR, \fBMANPAGER\fR, \fBMANPATH\fR, and \fBPKG_CONFIG_PATH\fR.
-Dangerous loader and language/runtime injection variables remain an elev security
-boundary and are rejected as setenv targets in any form, including the
-\fBLD_\fR, \fBDYLD_\fR, \fBPYTHON\fR, \fBRUBY\fR, \fBPERL5\fR, \fBLUA_\fR,
-\fBJAVA_\fR, \fBKRB5_\fR, \fBGEM_\fR, and \fBGIT_CONFIG\fR families as well as
-\fBIFS\fR, \fBENV\fR, \fBBASH_ENV\fR, \fBSHELLOPTS\fR, \fBPS4\fR,
-\fBBASH_XTRACEFD\fR, \fBPROMPT_COMMAND\fR, \fBHISTFILE\fR, \fBOPENSSL_CONF\fR,
-\fBGTK_MODULES\fR, \fBQT_PLUGIN_PATH\fR, \fBNODE_PATH\fR, \fBCLASSPATH\fR,
-\fBTZ\fR, and \fBTERMCAP\fR.  Source variables may have any valid name because
-their values are copied only into an allowed target, but a copied value must be a
-single printable line of at most 4096 bytes or the target is left unset.
+Every target and copy-source name may be any valid environment name of at most
+128 bytes. Literal, caller-copy, copy-from, and removal actions have no forbidden
+name blacklist. The administrator may therefore override secure defaults such as
+PATH and target identity variables or authorize loader and interpreter controls.
+Caller-copy and copy-from values have the neutral 4096-byte representation
+bound; slashes, percent signs, and control bytes are not rejected. Literal values
+are taken directly from the configuration token: the parser imposes no separate
+value-length limit or safety-character filter. At most one \fBsetenv\fR block is
+allowed per rule, and copy sources are always read before the environment is
+cleared, never from an earlier setenv result.
 
 .SS Matchers
 .TP
@@ -152,16 +155,17 @@ alternatives.  Unescaped commas select alternatives only when the argument has
 no unescaped pattern metacharacters; in glob or regular-expression arguments a
 comma is an ordinary character.  A trailing backslash is invalid.
 .PP
-Before policy is consulted, elev resolves the command it was asked to run into
-one absolute path: a bare name is looked up in elev's own fixed secure
-\fBPATH\fR, a relative path is completed with the current directory, and
-\fB//\fR, \fB/./\fR and \fB/../\fR are folded out textually.  Symbolic links are
-not resolved, so a policy that names a symlinked path keeps working.  That single
-resolved path is what a \fBcmd\fR matcher is compared against, what is recorded
-in the audit entry, and what is executed; elev never performs a second
-\fBPATH\fR lookup at exec time.  A \fBcmd\fR rule therefore also matches when the
-user typed a bare name, and a rule can no longer be evaded by spelling the same
-path differently.
+Before policy is consulted, elev attempts to normalize the requested command.
+A bare name is looked up in elev's own fixed \fBPATH\fR; a relative path is
+completed with the current directory; and \fB//\fR, \fB/./\fR and \fB/../\fR are
+folded out textually. Symbolic links are not resolved, so a policy that names a
+symlinked path keeps working. When this succeeds, the resulting path is used for
+matching, auditing, and execution. If lookup or construction fails, however,
+the original spelling is retained. In particular, an unresolved bare name is
+passed to \fBexecvpe\fR(3) after the environment has been rebuilt with the same
+fixed \fBPATH\fR, so a later path lookup does occur in that failure case. A
+\fBcmd\fR rule matches a bare invocation only when the initial lookup found the
+configured executable.
 .TP
 \fBdigest sha256:\fR\fIhex\fR
 Bind a \fBcmd\fR rule to the SHA-256 digest of its executable.  The digest is 64

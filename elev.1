@@ -1,4 +1,4 @@
-.TH ELEV 1 "2026-04-20" "1.0.0" "elev Manual"
+.TH ELEV 1 "2026-08-15" "1.0.0" "elev Manual"
 .SH NAME
 elev \- execute a command as another user
 .SH SYNOPSIS
@@ -11,18 +11,23 @@ allows a permitted user to execute a
 as another user, as specified by the configuration file
 .IR /etc/elev/conf .
 By default, the command is executed as the superuser (root).
+Administrator-authored policy may explicitly preserve or set any valid bounded
+environment variable name. These choices are authoritative even when they expose
+loader, interpreter, or path-search behavior; a setuid dynamic loader may still
+strip some incoming variables before elev starts.
 .PP
-The execution environment is strictly sanitized for security. All environment
-variables are cleared by default. \fBTERM\fR is preserved automatically when it
-exists, and additional locale-related variables may only be preserved when
-explicitly allowed by policy. A preserved value must be printable ASCII without
-\fB/\fR or \fB%\fR, otherwise the variable is dropped.
-The \fBPATH\fR variable is reset to a safe default value:
+The execution environment is cleared by default. \fBTERM\fR is preserved
+automatically only when its value passes the narrow printable ASCII filter that
+rejects \fB/\fR, \fB%\fR, and control bytes. PAM environment import remains
+limited to TERM and locale names and uses the same filter. Values copied by
+explicit \fBkeepenv\fR and \fBsetenv\fR have only bounded representation checks;
+literal \fBsetenv\fR values are not passed through that value filter.
+The \fBPATH\fR variable is reset to this fixed default value:
 .IP
 /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 .PP
-The file-creation mask of the command is the caller's own mask tightened to at
-least \fB022\fR, or exactly the value a matching rule states with \fBumask=\fR.
+The file-creation mask of the command is \fB022\fR unless a matching rule
+specifies the exact replacement with \fBumask=\fR.
 .PP
 Users may be required to authenticate themselves via PAM before the command is
 executed, depending on the policy. Authentication can be cached using the
@@ -32,10 +37,13 @@ invocations always require fresh authentication.
 Cached authentication is scoped to the target user, matched rule, and command
 line.
 .PP
-Commands may be invoked either as explicit paths or as bare command names.
-A bare command name is resolved through \fBelev\fR's fixed secure \fBPATH\fR, and
-a path is folded to its canonical form, before the policy decision is made; the
-resolved absolute path is the one that is matched, logged, and executed.
+Commands may be invoked either as paths or as bare command names.
+When resolution succeeds, a bare name is found through \fBelev\fR's fixed
+\fBPATH\fR and a path is folded textually before the policy decision; that result
+is matched, logged, and passed to execution. If resolution fails (including an
+unresolvable bare name, a failed current-directory lookup, or an overlong joined
+path), the original spelling is retained. A retained bare name is later passed to
+\fBexecvpe\fR(3), after \fBPATH\fR has been reset to the same fixed value.
 .PP
 Successful and refused invocations are recorded through \fBsyslog\fR(3) in the
 \fBauthpriv\fR facility, including the terminal and the full argument vector.
@@ -52,35 +60,48 @@ closes it after the command exits.
 Display command-line help with examples and exit.
 .TP
 .BR \-k ", " \-\-reset\-timestamp
-Invalidate the user's cached credentials (reset the persistence timestamp). 
-If no command is specified, \fBelev\fR will exit after resetting the timestamp. 
-This is equivalent to \fBsudo -k\fR.
+Invalidate the user's cached credentials (reset the persistence timestamp).
+If no command is specified, \fBelev\fR will exit after resetting the timestamp.
 .TP
 .BR \-K ", " \-\-reset\-all\-timestamps
 Invalidate all cached credentials for the invoking user across every TTY scope.
 If no command is specified, \fBelev\fR will exit after resetting them.
 .TP
-.BR \-u " \fIuser\fR"
+.BR \-n ", " \-\-non\-interactive
+Never ask the caller anything. If the matched rule needs a password and no valid
+cached authentication applies, \fBelev\fR reports that a password is required and
+exits with status 1 instead of prompting. It also refuses to wait for a
+conversation that another invocation is holding on the same terminal.
+.TP
+.BR \-u ", " \-\-user " \fIuser\fR"
 Execute the command as the specified \fIuser\fR instead of \fBroot\fR.
-The \fIuser\fR can be a login name or a numeric user ID (UID).
+The \fIuser\fR can be a login name, a numeric user ID, or a numeric user ID
+written with a leading \fB#\fR, as in \fB\-u\ #0\fR. Only a plain sequence of
+digits is read as an ID.
 .TP
 .BR \-v ", " \-\-version
 Print version information and exit.
+.PP
+A \fB\-\-\fR argument ends \fBelev\fR's own options, so a command whose name or
+first argument begins with a dash can be run as \fBelev \-\- \fIcommand\fR.
+Options after the command name belong to the command.
 
 .SH EXIT STATUS
-Upon successful execution, the exit status of \fBelev\fR will be the exit 
+Upon successful execution, the exit status of \fBelev\fR will be the exit
 status of the executed command.
 .PP
-If \fBelev\fR fails to execute the command due to an internal error, a 
-configuration mismatch, or an authentication failure, it exits with a 
-value of 1.
+If \fBelev\fR fails to execute the command due to an internal error, a
+configuration mismatch, or an authentication failure, it exits with a
+value of 1. A command that could not be executed at all yields 127 when it was
+not found and 126 when it was found but could not be run, including a refused
+\fBdigest\fR or \fBsafeowner\fR check.
 
 .SH EXAMPLES
 To run an interactive shell as root:
 .IP
 $ elev /bin/sh
 .PP
-To run a command resolved through the secure \fBPATH\fR:
+To run a command resolved through the fixed \fBPATH\fR:
 .IP
 $ elev id
 .PP
@@ -91,6 +112,10 @@ $ elev -u www-data /usr/bin/ls /var/www
 To update the system (requires appropriate rules in \fBelev.conf\fR):
 .IP
 $ elev /usr/bin/apt update
+.PP
+To run a command from a script without ever blocking on a prompt:
+.IP
+$ elev -n /usr/bin/systemctl reload nginx
 
 .SH FILES
 .TP
