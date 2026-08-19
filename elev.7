@@ -32,7 +32,7 @@ Before policy is consulted, elev attempts to resolve the requested command using
 its fixed \fBPATH\fR or the current directory and textually normalizes path
 components. On success, that result is matched, logged, and executed. Resolution
 failure retains the original spelling; an unresolved bare name can consequently
-undergo a later \fBexecvpe\fR(3) lookup after the same fixed \fBPATH\fR is installed.
+undergo a later \fBexecvp\fR(3) lookup after the same fixed \fBPATH\fR is installed.
 .IP \(bu 3
 Descriptors 0, 1 and 2 are guaranteed to be open before elev opens anything
 else, so a caller cannot arrange for a privileged file to become elev's standard
@@ -44,10 +44,21 @@ timestamp and lock files are reached only relative to it, never by re-resolving 
 pathname.
 .IP \(bu 3
 Audit records are written to the \fBauthpriv\fR facility under elev's own
-identity, and contain the invoking user, the target, the terminal, and the full
-argument vector with non-printable bytes escaped. A caller cannot forge the
-program name in the log by choosing \fBargv[0]\fR, nor inject extra log lines
-through a command argument.
+identity, and contain the invoking user, the target, the terminal, the line of the
+rule that decided the outcome, and the full argument vector with non-printable
+bytes escaped. A caller cannot forge the program name in the log by choosing
+\fBargv[0]\fR, nor inject extra log lines through a command argument.
+.IP \(bu 3
+\fB\-C\fR gives up the setuid privilege permanently before it opens the policy
+file, and neither authenticates nor executes nor logs. It therefore reads only
+what the caller can read, and cannot be used to quote an unreadable file back
+through a parse diagnostic. The decision it prints is the one the invoking user
+would get.
+.IP \(bu 3
+A shell invocation is not a special case in the policy: \fB\-s\fR and \fB\-i\fR
+resolve to the target user's shell, which is then matched, logged, and executed
+like any other command. \fB\-i\fR additionally renames \fBargv[0]\fR and changes
+to the target's home directory after privileges have been dropped to the target.
 .IP \(bu 3
 A terminating or stopping signal never leaves the terminal in the state elev put
 it in: the signal is recorded, echo and the saved line discipline are restored,
@@ -142,6 +153,12 @@ Review PAM policy in \fI/etc/pam.d/elev\fR for the local platform. Linux,
 FreeBSD, NetBSD, OpenBSD, and macOS may require different PAM stack entries.
 .IP \(bu 3
 Use \fBelev -k\fR to invalidate cached authentication for the current user and TTY.
+.IP \(bu 3
+Use \fBelev \-\-check\fR after editing \fI/etc/elev/conf\fR, and
+\fBelev \-\-check=\fIfile\fR on a draft before installing it: an invalid line
+rejects the whole file, so a mistake that is only found on the next invocation has
+already removed the way to fix it. Run it as root, since it reads the file with
+the caller's own privileges.
 .SH SEE ALSO
 .BR elev (1),
 .BR elev (5),

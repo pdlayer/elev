@@ -17,15 +17,22 @@ const Options = struct {
     reset_timestamp: bool = false,
     reset_all_timestamps: bool = false,
     non_interactive: bool = false,
+    mode: common.Mode = .command,
+    check: bool = false,
+    check_path: []const u8 = common.config_path,
+    owned_check_path: ?[]u8 = null,
     command: []const []const u8 = &.{},
 
     fn deinit(self: *Options, allocator: std.mem.Allocator) void {
         if (self.owned_target_user) |value| allocator.free(value);
+        if (self.owned_check_path) |value| allocator.free(value);
     }
 };
 
 const CliError = error{
     MissingCommand,
+    UnexpectedCommand,
+    ConflictingModes,
     InvalidOption,
     HelpRequested,
     VersionRequested,
@@ -61,6 +68,8 @@ pub fn main(init: std.process.Init) !void {
         const stderr = std.Io.File.stderr();
         switch (err) {
             error.MissingCommand => try writeAll(init.io, stderr, "elev: missing command\n"),
+            error.UnexpectedCommand => try writeAll(init.io, stderr, "elev: -s and -i take no command\n"),
+            error.ConflictingModes => try writeAll(init.io, stderr, "elev: -s and -i are mutually exclusive\n"),
             error.InvalidOption => {},
             error.HelpRequested => {
                 try printHelp(init.io, std.Io.File.stdout());
@@ -80,6 +89,8 @@ pub fn main(init: std.process.Init) !void {
 
     _ = util;
 
+    if (options.check) std.process.exit(try runCheck(init.io, allocator, &options));
+
     const current = c.getpwuid(c.getuid()) orelse {
         try writeAll(init.io, std.Io.File.stderr(), "elev: getpwuid\n");
         std.process.exit(1);
@@ -97,7 +108,7 @@ pub fn main(init: std.process.Init) !void {
     if (options.reset_all_timestamps) pam.resetAllPersistence(init.io, allocator, current_user) catch std.process.exit(1);
     if ((options.reset_timestamp or options.reset_all_timestamps) and options.command.len == 0) return;
 
-    var context = common.Context.init(allocator, options.target_user, options.command) catch |err| {
+    var context = common.Context.init(allocator, options.target_user, options.command, options.mode) catch |err| {
         const stderr = std.Io.File.stderr();
         switch (err) {
             error.CurrentUserLookupFailed => try writeAll(init.io, stderr, "elev: getpwuid\n"),
@@ -133,17 +144,20 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(1);
     };
     if (match.rule_type == .deny) {
+        var detail_buf: [32]u8 = undefined;
         common.audit.record(.{
             .kind = "denied",
             .user = context.user,
             .target = context.target_name,
             .tty = tty,
             .command = context.command,
-            .detail = "deny rule",
+            .detail = std.fmt.bufPrint(&detail_buf, "deny rule {d}", .{match.line}) catch "deny rule",
         });
         try writeAll(init.io, std.Io.File.stderr(), "elev: access denied\n");
         std.process.exit(1);
     }
+    var rule_buf: [32]u8 = undefined;
+    const rule_detail = std.fmt.bufPrint(&rule_buf, "rule {d}", .{match.line}) catch "rule";
 
     const scope_data = pam.serializeCacheScope(allocator, &context, match) catch {
         try writeAll(init.io, std.Io.File.stderr(), "elev: calloc\n");
@@ -162,6 +176,7 @@ pub fn main(init: std.process.Init) !void {
                     .target = context.target_name,
                     .tty = tty,
                     .command = context.command,
+                    .detail = rule_detail,
                 });
                 try writeAll(init.io, stderr, "elev: a password is required\n");
             },
@@ -172,6 +187,7 @@ pub fn main(init: std.process.Init) !void {
                     .target = context.target_name,
                     .tty = tty,
                     .command = context.command,
+                    .detail = rule_detail,
                 });
                 try writeAll(init.io, stderr, "elev: authentication coordination failed\n");
             },
@@ -182,6 +198,7 @@ pub fn main(init: std.process.Init) !void {
                     .target = context.target_name,
                     .tty = tty,
                     .command = context.command,
+                    .detail = rule_detail,
                 });
                 try writeAll(init.io, stderr, "elev: auth failed\n");
             },
@@ -202,6 +219,68 @@ pub fn main(init: std.process.Init) !void {
     std.process.exit(@intCast(status));
 }
 
+/// --check performs no privileged action, so it gives up the setuid privilege
+/// first: the policy file is then read as the caller, and a diagnostic quoting a
+/// file the caller cannot read is impossible.
+fn dropPrivileges() bool {
+    if (c.setgid(c.getgid()) != 0) return false;
+    if (c.setuid(c.getuid()) != 0) return false;
+    return c.getuid() == c.geteuid() and c.getgid() == c.getegid();
+}
+
+fn runCheck(io: std.Io, allocator: std.mem.Allocator, options: *const Options) !u8 {
+    const stdout = std.Io.File.stdout();
+    const stderr = std.Io.File.stderr();
+    if (!dropPrivileges()) {
+        try writeAll(io, stderr, "elev: could not drop privileges\n");
+        return 1;
+    }
+    // Ownership and permissions only decide whether the installed policy is
+    // usable, so they are checked where elev would read it.
+    const installed = std.mem.eql(u8, options.check_path, common.config_path);
+    var rules = (if (installed)
+        config.parseConfig(allocator, options.check_path)
+    else
+        config.parseUnprivileged(allocator, options.check_path)) catch |err| {
+        if (err != error.ReportedFatal) try writeAll(io, stderr, "elev: config: parse error\n");
+        return 1;
+    };
+    defer rules.deinit(allocator);
+
+    var line: [common.max_path + 64]u8 = undefined;
+    try writeAll(io, stdout, std.fmt.bufPrint(&line, "elev: {s}: ok, {d} rules\n", .{
+        options.check_path,
+        rules.items.items.len,
+    }) catch "elev: ok\n");
+    if (options.mode == .command and options.command.len == 0) return 0;
+
+    var context = common.Context.init(allocator, options.target_user, options.command, options.mode) catch |err| {
+        switch (err) {
+            error.UnknownTargetUser => {
+                try writeAll(io, stderr, "elev: unknown user: ");
+                try writeAll(io, stderr, options.target_user);
+                try writeAll(io, stderr, "\n");
+            },
+            else => try writeAll(io, stderr, "elev: check: lookup failed\n"),
+        }
+        return 1;
+    };
+    defer context.deinit(allocator);
+
+    const match = config.findMatchingRule(&rules, context) orelse {
+        try writeAll(io, stdout, "deny (no matching rule)\n");
+        return 1;
+    };
+    const verdict = if (match.rule_type == .deny)
+        "deny"
+    else if (match.nopass)
+        "permit nopass"
+    else
+        "permit";
+    try writeAll(io, stdout, std.fmt.bufPrint(&line, "{s} (rule {d})\n", .{ verdict, match.line }) catch "\n");
+    return if (match.rule_type == .deny) 1 else 0;
+}
+
 fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8) CliError!Options {
     var z_args = std.ArrayList([:0]u8).empty;
     defer {
@@ -219,7 +298,10 @@ fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8) CliError!Op
 
     var result = Options{};
     errdefer result.deinit(allocator);
-    c.optind = 1;
+    // Zero, not one: a second call in the same process has to reinitialize
+    // getopt's own bookkeeping, not just its index.
+    c.optind = 0;
+    if (@hasDecl(c, "optreset")) c.optreset = 1;
     c.opterr = 1;
     const long_options = [_]c.struct_option{
         .{ .name = "help", .has_arg = c.no_argument, .flag = null, .val = 'h' },
@@ -228,15 +310,31 @@ fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8) CliError!Op
         .{ .name = "non-interactive", .has_arg = c.no_argument, .flag = null, .val = 'n' },
         .{ .name = "reset-timestamp", .has_arg = c.no_argument, .flag = null, .val = 'k' },
         .{ .name = "reset-all-timestamps", .has_arg = c.no_argument, .flag = null, .val = 'K' },
+        .{ .name = "shell", .has_arg = c.no_argument, .flag = null, .val = 's' },
+        .{ .name = "login", .has_arg = c.no_argument, .flag = null, .val = 'i' },
+        .{ .name = "check", .has_arg = c.optional_argument, .flag = null, .val = 'C' },
         .{ .name = null, .has_arg = 0, .flag = null, .val = 0 },
     };
+    var shell = false;
+    var login = false;
     while (true) {
-        const ch = c.getopt_long(@intCast(args.len), c_argv.items.ptr, "+nu:vhkK", &long_options, null);
+        const ch = c.getopt_long(@intCast(args.len), c_argv.items.ptr, "+nu:vhkKsiC::", &long_options, null);
         if (ch == -1) break;
         switch (ch) {
             'k' => result.reset_timestamp = true,
             'K' => result.reset_all_timestamps = true,
             'n' => result.non_interactive = true,
+            's' => shell = true,
+            'i' => login = true,
+            'C' => {
+                result.check = true;
+                if (c.optarg) |arg| {
+                    if (result.owned_check_path) |old| allocator.free(old);
+                    const owned = allocator.dupe(u8, std.mem.span(arg)) catch return error.OutOfMemory;
+                    result.owned_check_path = owned;
+                    result.check_path = owned;
+                }
+            },
             'u' => {
                 if (result.owned_target_user) |old| allocator.free(old);
                 const owned = allocator.dupe(u8, std.mem.span(c.optarg)) catch return error.OutOfMemory;
@@ -248,8 +346,13 @@ fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8) CliError!Op
             else => return error.InvalidOption,
         }
     }
+    if (shell and login) return error.ConflictingModes;
+    if (login) result.mode = .login else if (shell) result.mode = .shell;
     result.command = args[@intCast(c.optind)..];
-    if (result.command.len == 0 and !result.reset_timestamp and !result.reset_all_timestamps)
+    // A shell invocation supplies its own command, and --check only reads policy.
+    if (result.mode != .command and result.command.len != 0) return error.UnexpectedCommand;
+    if (result.command.len == 0 and result.mode == .command and !result.check and
+        !result.reset_timestamp and !result.reset_all_timestamps)
         return error.MissingCommand;
     return result;
 }
@@ -289,9 +392,15 @@ fn printHelp(io: std.Io, file: std.Io.File) !void {
             "  -u, --user user             Run the command as user instead of root.\n" ++
             "                              A user may be named, or given as a numeric\n" ++
             "                              id, optionally written as #id.\n" ++
+            "  -s, --shell                 Run the target user's shell.\n" ++
+            "  -i, --login                 Run it as a login shell, from the target's\n" ++
+            "                              home directory.\n" ++
             "  -n, --non-interactive       Never prompt; fail if a password is needed.\n" ++
             "  -k, --reset-timestamp       Drop the current TTY authentication cache.\n" ++
-            "  -K, --reset-all-timestamps  Drop all authentication caches for this user.\n",
+            "  -K, --reset-all-timestamps  Drop all authentication caches for this user.\n" ++
+            "  -C, --check[=file]          Check a policy file and exit, without any\n" ++
+            "                              privilege. With a command, report whether it\n" ++
+            "                              would be permitted.\n",
     );
 }
 
@@ -330,6 +439,41 @@ test "native CLI accepts reset without a command" {
     defer options.deinit(std.testing.allocator);
     try std.testing.expect(options.reset_timestamp);
     try std.testing.expectEqual(@as(usize, 0), options.command.len);
+}
+
+test "shell and login modes replace the command and exclude each other" {
+    const allocator = std.testing.allocator;
+    var shell = try parseArgs(allocator, &[_][]const u8{ "elev", "-s" });
+    defer shell.deinit(allocator);
+    try std.testing.expectEqual(common.Mode.shell, shell.mode);
+    try std.testing.expectEqual(@as(usize, 0), shell.command.len);
+
+    var login = try parseArgs(allocator, &[_][]const u8{ "elev", "--login", "-u", "daemon" });
+    defer login.deinit(allocator);
+    try std.testing.expectEqual(common.Mode.login, login.mode);
+    try std.testing.expectEqualStrings("daemon", login.target_user);
+
+    try std.testing.expectError(error.UnexpectedCommand, parseArgs(allocator, &[_][]const u8{ "elev", "-s", "/bin/sh" }));
+    try std.testing.expectError(error.ConflictingModes, parseArgs(allocator, &[_][]const u8{ "elev", "-si" }));
+}
+
+test "check takes an optional path and an optional command" {
+    const allocator = std.testing.allocator;
+    var bare = try parseArgs(allocator, &[_][]const u8{ "elev", "--check" });
+    defer bare.deinit(allocator);
+    try std.testing.expect(bare.check);
+    try std.testing.expectEqualStrings(common.config_path, bare.check_path);
+    try std.testing.expectEqual(@as(usize, 0), bare.command.len);
+
+    var with_command = try parseArgs(allocator, &[_][]const u8{ "elev", "--check=/tmp/draft", "/usr/bin/id" });
+    defer with_command.deinit(allocator);
+    try std.testing.expectEqualStrings("/tmp/draft", with_command.check_path);
+    try std.testing.expectEqual(@as(usize, 1), with_command.command.len);
+
+    // An optional argument to a short option has to be attached.
+    var attached = try parseArgs(allocator, &[_][]const u8{ "elev", "-C/tmp/draft" });
+    defer attached.deinit(allocator);
+    try std.testing.expectEqualStrings("/tmp/draft", attached.check_path);
 }
 
 test "import module tests" {

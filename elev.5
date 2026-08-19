@@ -138,7 +138,9 @@ regular-expression-only quantifier such as \fB+\fR is a restricted regular
 expression; for example, \fB[0-9]+\fR.  The supported regular-expression atoms
 are literals, dot, bracket classes, escaped literals, and the \fB*\fR, \fB+\fR,
 and \fB?\fR quantifiers.  Grouping, alternation, backreferences, lookaround, and
-substring matching are not supported.  Invalid patterns reject the config.
+substring matching are not supported.  Invalid patterns reject the config, as does
+a pattern longer than 1024 bytes.  The argument a pattern is matched against has
+no length limit.
 .PP
 A final \fB...\fR matcher accepts any number of further arguments, including
 none, so that only the leading arguments are constrained:
@@ -162,7 +164,7 @@ folded out textually. Symbolic links are not resolved, so a policy that names a
 symlinked path keeps working. When this succeeds, the resulting path is used for
 matching, auditing, and execution. If lookup or construction fails, however,
 the original spelling is retained. In particular, an unresolved bare name is
-passed to \fBexecvpe\fR(3) after the environment has been rebuilt with the same
+passed to \fBexecvp\fR(3) after the environment has been rebuilt with the same
 fixed \fBPATH\fR, so a later path lookup does occur in that failure case. A
 \fBcmd\fR rule matches a bare invocation only when the initial lookup found the
 configured executable.

@@ -16,8 +16,15 @@ _elev() {
             ;;
     esac
 
+    if [[ "$cur" == --check=* ]]; then
+        local partial=${cur#--check=}
+        COMPREPLY=( $(compgen -f -- "$partial") )
+        COMPREPLY=( "${COMPREPLY[@]/#/--check=}" )
+        return 0
+    fi
+
     if [[ "$cur" == -* ]]; then
-        COMPREPLY=( $(compgen -W "-u -n -v -h -k -K --user --non-interactive --version --help --reset-timestamp --reset-all-timestamps" -- "$cur") )
+        COMPREPLY=( $(compgen -W "-u -n -v -h -k -K -s -i -C --user --non-interactive --version --help --reset-timestamp --reset-all-timestamps --shell --login --check" -- "$cur") )
         return 0
     fi
 

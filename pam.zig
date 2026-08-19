@@ -13,7 +13,6 @@ pub const c = @cImport({
     @cInclude("string.h");
     @cInclude("sys/file.h");
     @cInclude("sys/stat.h");
-    @cInclude("sys/sysmacros.h");
     @cInclude("sys/wait.h");
     @cInclude("termios.h");
     @cInclude("time.h");
@@ -23,7 +22,7 @@ pub const c = @cImport({
 pub const Error = error{ AuthenticationFailed, AuthenticationCoordinationFailed, PasswordRequired, OutOfMemory, PersistenceFailed };
 
 fn errnoPtr() *c_int {
-    return c.__errno_location();
+    return std.c._errno();
 }
 
 fn isMode(st: c.struct_stat, kind: c.mode_t) bool {
@@ -265,14 +264,19 @@ fn controllingTtyDevice(io: std.Io) ?c.dev_t {
     return st.st_rdev;
 }
 
+/// The device number already identifies the terminal; splitting it into major and
+/// minor needs a Linux-only header.
+fn deviceKey(device: c.dev_t) u64 {
+    return @as(std.meta.Int(.unsigned, @bitSizeOf(c.dev_t)), @bitCast(device));
+}
+
 fn authLockName(io: std.Io, user: []const u8, out: *[max_name]u8) Error![:0]const u8 {
     const device = controllingTtyDevice(io) orelse return error.AuthenticationCoordinationFailed;
     var user_hash_buf: [17]u8 = undefined;
     const user_hash = userHash(user, &user_hash_buf);
-    return std.fmt.bufPrintZ(out, "auth_{s}_{x}_{x}", .{
+    return std.fmt.bufPrintZ(out, "auth_{s}_{x}", .{
         user_hash,
-        c.major(device),
-        c.minor(device),
+        deviceKey(device),
     }) catch return error.AuthenticationCoordinationFailed;
 }
 
@@ -381,7 +385,14 @@ fn checkPersist(io: std.Io, user: [*:0]const u8, key: [*:0]const u8, data: []con
         if (got > data.len - offset or !std.mem.eql(u8, data[offset..][0..got], buf[0..got])) return false;
         offset += got;
     }
-    return offset == data.len and timeoutValid(limit, c.time(null), st.st_mtim.tv_sec);
+    return offset == data.len and timeoutValid(limit, c.time(null), modifiedSeconds(&st));
+}
+
+/// Linux and the BSDs name the timespec field differently.
+fn modifiedSeconds(st: *const c.struct_stat) c.time_t {
+    if (@hasField(c.struct_stat, "st_mtim")) return st.st_mtim.tv_sec;
+    if (@hasField(c.struct_stat, "st_mtimespec")) return st.st_mtimespec.tv_sec;
+    return st.st_mtime;
 }
 
 fn openTimestamp(dir_fd: c_int, name: []const u8) !c_int {

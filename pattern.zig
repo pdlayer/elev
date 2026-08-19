@@ -175,6 +175,8 @@ fn retryGlob(star_after: ?usize, p: *usize, star_value: *usize, v: *usize, value
 
 const Atom = struct { start: usize, end: usize, min: usize = 1, max: ?usize = 1 };
 
+pub const max_pattern_len: usize = 1024;
+
 fn nextAtom(text: []const u8, index: *usize) Error!Atom {
     var atom = Atom{ .start = index.*, .end = undefined };
     if (index.* >= text.len) return error.InvalidPattern;
@@ -212,8 +214,8 @@ fn nextAtom(text: []const u8, index: *usize) Error!Atom {
 }
 
 fn validateRegex(text: []const u8) Error!void {
-    var i: usize = 0;
-    while (i < text.len) _ = try nextAtom(text, &i);
+    var program: Program = undefined;
+    try compile(text, &program);
 }
 
 fn atomMatches(atom: []const u8, byte: u8) bool {
@@ -222,39 +224,72 @@ fn atomMatches(atom: []const u8, byte: u8) bool {
     return atom[0] == '.' or atom[0] == byte;
 }
 
-// A concatenation of atoms, matched by keeping only the reachable argument
-// offsets. An unbounded atom scans each byte at most once per atom, so this stays
-// O(pattern_atoms * value.len) even for a repetitive pattern.
-fn regexMatch(text: []const u8, value: []const u8) bool {
-    if (value.len > 4096 or text.len > 4096) return false;
-    var current: [4097]bool = [_]bool{false} ** 4097;
-    var next: [4097]bool = [_]bool{false} ** 4097;
-    current[0] = true;
-    var p: usize = 0;
-    while (p < text.len) {
-        const atom = nextAtom(text, &p) catch return false;
-        @memset(next[0 .. value.len + 1], false);
-        var covered: ?usize = null;
-        for (0..value.len + 1) |start| {
-            if (!current[start]) continue;
-            if (atom.min == 0) next[start] = true;
-            // A run starting inside an already scanned run ends at the same byte,
-            // so everything it would mark is marked already.
-            if (atom.max == null) {
-                if (covered) |limit| {
-                    if (start <= limit) continue;
-                }
-            }
-            var end = start;
-            while (end < value.len and atomMatches(text[atom.start..atom.end], value[end]) and (atom.max == null or end - start < atom.max.?)) {
-                end += 1;
-                if (end - start >= atom.min) next[end] = true;
-            }
-            if (atom.max == null) covered = end;
+// A concatenation of atoms, matched by walking the value once and keeping the set
+// of atoms it could currently be inside. The state set is bounded by the pattern,
+// so an argument of any length is matched exactly.
+const Repeat = enum { once, optional, star };
+
+const Program = struct {
+    text: []const u8 = &.{},
+    start: [max_pattern_len]u16 = undefined,
+    end: [max_pattern_len]u16 = undefined,
+    repeat: [max_pattern_len]Repeat = undefined,
+    len: usize = 0,
+
+    fn atom(self: *const Program, index: usize) []const u8 {
+        return self.text[self.start[index]..self.end[index]];
+    }
+};
+
+const StateSet = std.StaticBitSet(max_pattern_len + 1);
+
+fn compile(text: []const u8, out: *Program) Error!void {
+    if (text.len > max_pattern_len) return error.InvalidPattern;
+    out.* = .{ .text = text };
+    var i: usize = 0;
+    while (i < text.len) {
+        const atom = try nextAtom(text, &i);
+        // '+' is one mandatory repetition followed by any number of further ones.
+        const repeats: []const Repeat = if (atom.max == null)
+            if (atom.min == 0) &.{.star} else &.{ .once, .star }
+        else if (atom.min == 0) &.{.optional} else &.{.once};
+        for (repeats) |repeat| {
+            if (out.len == max_pattern_len) return error.InvalidPattern;
+            out.start[out.len] = @intCast(atom.start);
+            out.end[out.len] = @intCast(atom.end);
+            out.repeat[out.len] = repeat;
+            out.len += 1;
         }
+    }
+}
+
+/// A skippable atom only ever leads to the next one, so one forward sweep closes
+/// the set.
+fn closeSkippable(program: *const Program, states: *StateSet) void {
+    for (0..program.len) |i| {
+        if (states.isSet(i) and program.repeat[i] != .once) states.set(i + 1);
+    }
+}
+
+fn regexMatch(text: []const u8, value: []const u8) bool {
+    var program: Program = undefined;
+    compile(text, &program) catch return false;
+    var current = StateSet.initEmpty();
+    current.set(0);
+    closeSkippable(&program, &current);
+    for (value) |byte| {
+        var next = StateSet.initEmpty();
+        var it = current.iterator(.{});
+        while (it.next()) |state| {
+            if (state == program.len) continue;
+            if (!atomMatches(program.atom(state), byte)) continue;
+            next.set(if (program.repeat[state] == .star) state else state + 1);
+        }
+        closeSkippable(&program, &next);
+        if (next.findFirstSet() == null) return false;
         current = next;
     }
-    return current[value.len];
+    return current.isSet(program.len);
 }
 
 test "classification, escaping, alternatives, and full matching" {
@@ -313,4 +348,25 @@ test "a long argument against a repetitive pattern stays fast" {
     try std.testing.expectEqual(Kind.regex, classify(text));
     try validate(text, .regex);
     try std.testing.expect(!matches(text, .regex, &value_buf));
+}
+
+test "an argument longer than the pattern bound is still matched exactly" {
+    var value: [8192]u8 = undefined;
+    @memset(&value, 'a');
+    try std.testing.expect(matches("a+", .regex, &value));
+    try std.testing.expect(!matches("a+b", .regex, &value));
+    value[4095] = 'x';
+    try std.testing.expect(!matches("a+", .regex, &value));
+    try std.testing.expect(matches("a+[x]a+", .regex, &value));
+    try std.testing.expect(matches(".+", .regex, &value));
+}
+
+test "an overlong pattern is rejected instead of never matching" {
+    const long = "a+" ** (max_pattern_len / 2 + 1);
+    try std.testing.expectEqual(Kind.regex, classify(long));
+    try std.testing.expectError(error.InvalidPattern, validate(long, .regex));
+
+    const limit = "a+" ** (max_pattern_len / 2);
+    try validate(limit, .regex);
+    try std.testing.expect(matches(limit, .regex, "a" ** 600));
 }

@@ -336,7 +336,7 @@ pub const ConfigError = ParseError || error{
 };
 
 fn errnoText() []const u8 {
-    return std.mem.span(c.strerror(c.__errno_location().*));
+    return std.mem.span(c.strerror(std.c._errno().*));
 }
 
 fn fatal(comptime fmt: []const u8, args: anytype) ConfigError {
@@ -476,8 +476,21 @@ fn reportParseError(lineno: usize, diag: Diagnostic) void {
 pub fn parseConfig(allocator: std.mem.Allocator, path: []const u8) ConfigError!RuleList {
     const fd = try openSecureConfig(allocator, path);
     defer _ = c.close(fd);
-    var list = RuleList{};
-    errdefer list.deinit(allocator);
+    return readAndParse(allocator, fd);
+}
+
+/// For --check, where the file is read with the caller's own privileges and the
+/// ownership rules that apply to the installed policy are not the question.
+pub fn parseUnprivileged(allocator: std.mem.Allocator, path: []const u8) ConfigError!RuleList {
+    const path_z = allocator.dupeZ(u8, path) catch return error.OutOfMemory;
+    defer allocator.free(path_z);
+    const fd = std.posix.openat(std.posix.AT.FDCWD, path_z, .{ .CLOEXEC = true }, 0) catch
+        return fatal("open: {s}: {s}", .{ path, errnoText() });
+    defer _ = c.close(fd);
+    return readAndParse(allocator, fd);
+}
+
+fn readAndParse(allocator: std.mem.Allocator, fd: c_int) ConfigError!RuleList {
     var contents = std.ArrayList(u8).empty;
     defer contents.deinit(allocator);
     var read_buffer: [8192]u8 = undefined;
@@ -486,16 +499,30 @@ pub fn parseConfig(allocator: std.mem.Allocator, path: []const u8) ConfigError!R
         if (count == 0) break;
         contents.appendSlice(allocator, read_buffer[0..count]) catch return error.OutOfMemory;
     }
-    var lines = std.mem.splitScalar(u8, contents.items, '\n');
+    return parseRules(allocator, contents.items);
+}
+
+pub fn parseRules(allocator: std.mem.Allocator, contents: []const u8) ConfigError!RuleList {
+    var list = RuleList{};
+    errdefer list.deinit(allocator);
+    var lines = std.mem.splitScalar(u8, contents, '\n');
     var lineno: usize = 0;
     while (lines.next()) |line| {
         lineno += 1;
         var diag: Diagnostic = undefined;
         const rule = parseRuleLineDiagnostic(allocator, line, &diag) catch |err| {
-            if (err != error.OutOfMemory) reportParseError(lineno, diag);
-            return err;
+            if (err == error.OutOfMemory) return err;
+            reportParseError(lineno, diag);
+            return error.ReportedFatal;
         };
-        if (rule) |value| list.items.append(allocator, value) catch return error.OutOfMemory;
+        if (rule) |value| {
+            var owned = value;
+            owned.line = lineno;
+            list.items.append(allocator, owned) catch {
+                owned.deinit(allocator);
+                return error.OutOfMemory;
+            };
+        }
     }
     resolveDenyIdentities(&list);
     return list;
@@ -569,6 +596,21 @@ test "duration parser preserves elev units" {
     try std.testing.expectEqual(@as(i64, 300), try parseDuration("5m"));
     try std.testing.expectEqual(@as(i64, 7200), try parseDuration("2h"));
     try std.testing.expectError(error.InvalidDuration, parseDuration("1w"));
+}
+
+test "parsed rules carry the line they came from" {
+    const allocator = std.testing.allocator;
+    const contents =
+        \\# comment
+        \\permit root as root cmd /usr/bin/id
+        \\
+        \\deny root as root cmd /usr/bin/rm
+    ;
+    var rules = try parseRules(allocator, contents);
+    defer rules.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), rules.items.items.len);
+    try std.testing.expectEqual(@as(usize, 2), rules.items.items[0].line);
+    try std.testing.expectEqual(@as(usize, 4), rules.items.items[1].line);
 }
 
 test "parse and match an exact command rule" {

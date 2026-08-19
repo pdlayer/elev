@@ -3,7 +3,13 @@
 elev \- execute a command as another user
 .SH SYNOPSIS
 .B elev
-[\fB\-h\fR] [\fB\-v\fR] [\fB\-k\fR] [\fB\-K\fR] [\fB\-u\fR \fIuser\fR] \fIcommand\fR [\fIargument\fR ...]
+[\fB\-h\fR] [\fB\-v\fR] [\fB\-k\fR] [\fB\-K\fR] [\fB\-n\fR] [\fB\-u\fR \fIuser\fR] \fIcommand\fR [\fIargument\fR ...]
+.br
+.B elev
+[\fB\-n\fR] [\fB\-u\fR \fIuser\fR] {\fB\-s\fR | \fB\-i\fR}
+.br
+.B elev
+\fB\-C\fR[\fIfile\fR] [\fB\-u\fR \fIuser\fR] [\fIcommand\fR [\fIargument\fR ...]]
 .SH DESCRIPTION
 .B elev
 allows a permitted user to execute a
@@ -43,10 +49,11 @@ When resolution succeeds, a bare name is found through \fBelev\fR's fixed
 is matched, logged, and passed to execution. If resolution fails (including an
 unresolvable bare name, a failed current-directory lookup, or an overlong joined
 path), the original spelling is retained. A retained bare name is later passed to
-\fBexecvpe\fR(3), after \fBPATH\fR has been reset to the same fixed value.
+\fBexecvp\fR(3), after \fBPATH\fR has been reset to the same fixed value.
 .PP
 Successful and refused invocations are recorded through \fBsyslog\fR(3) in the
-\fBauthpriv\fR facility, including the terminal and the full argument vector.
+\fBauthpriv\fR facility, including the terminal, the full argument vector, and the
+line of the policy rule that decided the outcome.
 .PP
 \fBelev\fR is designed to stay portable across Linux, FreeBSD, NetBSD, and
 OpenBSD. macOS can also work, but may require a locally tailored PAM policy.
@@ -56,8 +63,22 @@ closes it after the command exits.
 
 .SH OPTIONS
 .TP
+.BR \-C ", " \-\-check [=\fIfile\fR]
+Check policy and exit without running anything. Without \fIfile\fR the installed
+\fI/etc/elev/conf\fR is used and its ownership and permissions are checked as
+well; any other path is only parsed. The setuid privilege is dropped permanently
+before the file is opened, so nothing is read that the caller could not read
+themselves. When a command, \fB\-s\fR, or \fB\-i\fR is also given, the policy
+decision for the invoking user is printed as \fBdeny\fR, \fBpermit\fR, or
+\fBpermit nopass\fR, together with the line of the matching rule. No
+authentication is performed and no audit record is written.
+.TP
 .BR \-h ", " \-\-help
 Display command-line help with examples and exit.
+.TP
+.BR \-i ", " \-\-login
+Run the target user's shell as a login shell: its name is passed with a leading
+dash and it starts in the target user's home directory. No command may be given.
 .TP
 .BR \-k ", " \-\-reset\-timestamp
 Invalidate the user's cached credentials (reset the persistence timestamp).
@@ -72,6 +93,11 @@ Never ask the caller anything. If the matched rule needs a password and no valid
 cached authentication applies, \fBelev\fR reports that a password is required and
 exits with status 1 instead of prompting. It also refuses to wait for a
 conversation that another invocation is holding on the same terminal.
+.TP
+.BR \-s ", " \-\-shell
+Run the target user's shell, as recorded in the passwd database. That shell path
+is what the policy matches, what is logged, and what is executed, so a \fBcmd\fR
+rule has to name it. No command may be given.
 .TP
 .BR \-u ", " \-\-user " \fIuser\fR"
 Execute the command as the specified \fIuser\fR instead of \fBroot\fR.
@@ -95,6 +121,10 @@ configuration mismatch, or an authentication failure, it exits with a
 value of 1. A command that could not be executed at all yields 127 when it was
 not found and 126 when it was found but could not be run, including a refused
 \fBdigest\fR or \fBsafeowner\fR check.
+.PP
+With \fB\-C\fR, a status of 0 means the file parsed and, when a decision was
+requested, that the invocation would be permitted. A status of 1 means the file
+was rejected or could not be read, or that the invocation would be refused.
 
 .SH EXAMPLES
 To run an interactive shell as root:
@@ -116,6 +146,18 @@ $ elev /usr/bin/apt update
 To run a command from a script without ever blocking on a prompt:
 .IP
 $ elev -n /usr/bin/systemctl reload nginx
+.PP
+To get a root login shell in root's home directory:
+.IP
+$ elev -i
+.PP
+To check a draft policy file before installing it:
+.IP
+$ elev --check=./conf.new
+.PP
+To ask whether the installed policy would permit a command:
+.IP
+$ elev --check /usr/bin/systemctl restart nginx
 
 .SH FILES
 .TP

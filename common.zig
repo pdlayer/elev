@@ -118,6 +118,8 @@ pub const Rule = struct {
     who: []u8,
     is_group: bool = false,
     as_user: []u8,
+    /// Line the rule was read from, reported in the audit trail.
+    line: usize = 0,
     cmd: ?[]u8 = null,
     deny_cmd: ?[]u8 = null,
     /// Only ever used to widen a denial, never a permission.
@@ -154,6 +156,10 @@ pub const Rule = struct {
 };
 
 pub const ContextError = error{ CurrentUserLookupFailed, GroupsLookupFailed, UnknownTargetUser, OutOfMemory };
+
+/// What the caller asked to run: an explicit command line, the target user's
+/// shell, or that shell as a login shell.
+pub const Mode = enum { command, shell, login };
 
 /// Caller-controlled bytes are escaped and passed as a "%s" argument, so a
 /// command line can neither forge a log line nor be read as a format string.
@@ -399,10 +405,12 @@ pub const Context = struct {
     /// Argument vector whose first element is the resolved absolute path.
     command: []const []const u8,
     command_id: ?FileId = null,
+    /// The command is the target's shell, entered as a login shell.
+    login: bool = false,
     owned_command: []const []const u8 = &.{},
     owned_command_path: []const u8 = &.{},
 
-    pub fn init(allocator: std.mem.Allocator, target_user: []const u8, command: []const []const u8) ContextError!Context {
+    pub fn init(allocator: std.mem.Allocator, target_user: []const u8, command: []const []const u8, mode: Mode) ContextError!Context {
         const current = c.getpwuid(c.getuid()) orelse return error.CurrentUserLookupFailed;
         var result = Context{
             .user = try allocator.dupe(u8, std.mem.span(current.*.pw_name)),
@@ -414,24 +422,9 @@ pub const Context = struct {
             .target_home = undefined,
             .target_shell = undefined,
             .command = command,
+            .login = mode == .login,
         };
         errdefer allocator.free(result.user);
-
-        if (command.len != 0) {
-            const storage = try allocator.alloc([]const u8, command.len);
-            errdefer allocator.free(storage);
-            @memcpy(storage, command);
-            const resolved = try resolveCommandPath(allocator, command[0]);
-            storage[0] = resolved;
-            result.owned_command = storage;
-            result.owned_command_path = resolved;
-            result.command = storage;
-            result.command_id = fileId(resolved);
-        }
-        errdefer {
-            allocator.free(result.owned_command_path);
-            allocator.free(result.owned_command);
-        }
 
         const count = c.getgroups(0, null);
         if (count == -1) return error.GroupsLookupFailed;
@@ -447,6 +440,11 @@ pub const Context = struct {
                     result.group_names[index] = try allocator.dupe(u8, std.mem.span(group.*.gr_name));
             }
         }
+        errdefer {
+            for (result.group_names) |name| if (name) |value| allocator.free(value);
+            allocator.free(result.group_names);
+            allocator.free(result.groups);
+        }
 
         const target_z = try allocator.dupeZ(u8, target_user);
         defer allocator.free(target_z);
@@ -458,6 +456,23 @@ pub const Context = struct {
         result.target_home = try allocator.dupe(u8, if (target.*.pw_dir) |p| std.mem.span(p) else "/");
         errdefer allocator.free(result.target_home);
         result.target_shell = try allocator.dupe(u8, if (target.*.pw_shell) |p| std.mem.span(p) else "/bin/sh");
+        errdefer allocator.free(result.target_shell);
+
+        // A shell invocation carries no command line of its own, so the target's
+        // own shell becomes the command that policy sees, logs, and executes.
+        const shell = [_][]const u8{if (result.target_shell.len != 0) result.target_shell else "/bin/sh"};
+        const requested = if (mode == .command) command else shell[0..];
+        if (requested.len != 0) {
+            const storage = try allocator.alloc([]const u8, requested.len);
+            errdefer allocator.free(storage);
+            @memcpy(storage, requested);
+            const resolved = try resolveCommandPath(allocator, requested[0]);
+            storage[0] = resolved;
+            result.owned_command = storage;
+            result.owned_command_path = resolved;
+            result.command = storage;
+            result.command_id = fileId(resolved);
+        }
         return result;
     }
 

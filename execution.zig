@@ -25,7 +25,7 @@ const c = @cImport({
 extern fn dprintf(fd: c_int, format: [*:0]const u8, ...) c_int;
 
 fn errnoPtr() *c_int {
-    return c.__errno_location();
+    return std.c._errno();
 }
 
 const Terminal = struct {
@@ -130,9 +130,26 @@ const Pty = struct {
     }
 };
 
+/// macOS has no pipe2; nothing else runs between the two calls here, so setting
+/// the flag afterwards is equivalent.
+const has_pipe2 = switch (builtin.target.os.tag) {
+    .linux, .freebsd, .netbsd, .openbsd, .dragonfly, .illumos, .emscripten, .serenity => true,
+    else => false,
+};
+
 fn pipeCloexec() ![2]c_int {
     var fds: [2]c_int = undefined;
-    if (c.pipe2(&fds, c.O_CLOEXEC) != 0) return error.PipeFailed;
+    if (has_pipe2) {
+        if (c.pipe2(&fds, c.O_CLOEXEC) != 0) return error.PipeFailed;
+        return fds;
+    }
+    if (c.pipe(&fds) != 0) return error.PipeFailed;
+    for (fds) |fd| {
+        if (c.fcntl(fd, c.F_SETFD, c.FD_CLOEXEC) != -1) continue;
+        _ = c.close(fds[0]);
+        _ = c.close(fds[1]);
+        return error.PipeFailed;
+    }
     return fds;
 }
 
@@ -168,7 +185,9 @@ fn safeSetenv(name: [*:0]const u8, value: [*:0]const u8) bool {
 extern var environ: [*c][*c]u8;
 
 fn clearEnvironment() bool {
-    if (builtin.target.abi == .gnu or builtin.target.os.tag == .freebsd or builtin.target.os.tag == .netbsd or builtin.target.os.tag == .openbsd or builtin.target.os.tag == .macos) {
+    // Of the supported systems only glibc and FreeBSD declare clearenv; the loop
+    // below is the fallback everywhere else.
+    if (builtin.target.abi == .gnu or builtin.target.os.tag == .freebsd) {
         if (c.clearenv() == 0) return true;
         if (errnoPtr().* != c.ENOSYS) return false;
     }
@@ -585,10 +604,9 @@ fn closeInheritedFds(keep_first: c_int, keep_second: c_int) void {
     }
 }
 
-fn runChild(context: *const common.Context, rule: *const common.Rule, env: *const std.process.Environ.Map, fds: *[2]c_int, argv: [*c][*c]u8, target_name: [*:0]const u8, pty: ?*const Pty) noreturn {
+fn runChild(context: *const common.Context, rule: *const common.Rule, env: *const std.process.Environ.Map, fds: *[2]c_int, argv: [*c][*c]u8, command: [*:0]const u8, target_name: [*:0]const u8, home: ?[*:0]const u8, pty: ?*const Pty) noreturn {
     _ = c.close(fds[0]);
     if (pty) |device| attachPty(device, fds);
-    const command: [*:0]const u8 = @ptrCast(argv[0]);
     const exec_fd = resolveExecFd(rule, command) catch |err| {
         writeExecStatus(fds[1], 126);
         _ = dprintf(c.STDERR_FILENO, "elev: command verification failed: %s\n", @errorName(err).ptr);
@@ -600,6 +618,11 @@ fn runChild(context: *const common.Context, rule: *const common.Rule, env: *cons
     _ = c.umask(0o077);
     _ = c.umask(@intCast(effectiveUmask(rule.umask)));
     if (!secureEnv(rule, context, env)) childFail(fds, errnoPtr().*, "secure_env");
+    if (home) |directory| {
+        // Entered with the target's own privileges, so an unreachable home is the
+        // target's problem rather than a way to land somewhere else.
+        if (c.chdir(directory) != 0) childFail(fds, errnoPtr().*, "chdir");
+    }
     closeInheritedFds(fds[1], exec_fd);
     if (exec_fd >= 0) {
         if (builtin.target.os.tag == .linux) {
@@ -614,7 +637,9 @@ fn runChild(context: *const common.Context, rule: *const common.Rule, env: *cons
     } else if (std.mem.indexOfScalar(u8, std.mem.span(command), '/') != null) {
         _ = c.execve(command, argv, environ);
     } else {
-        _ = c.execvpe(command, argv, environ);
+        // Equivalent to execvpe with the environment just built, and unlike it,
+        // present outside glibc.
+        _ = c.execvp(command, argv);
     }
     const err = errnoPtr().*;
     const status: u8 = if (err == c.ENOENT or err == c.ENOTDIR) 127 else if (err == c.EACCES or err == c.EPERM or err == c.EISDIR) 126 else 125;
@@ -645,6 +670,13 @@ fn shouldLogSuccess(rule: *const common.Rule) bool {
     return !rule.nolog;
 }
 
+/// A login shell is told so through its own name, as the convention requires.
+fn loginArgv0(allocator: std.mem.Allocator, path: []const u8) ![:0]u8 {
+    const slash = std.mem.lastIndexOfScalar(u8, path, '/');
+    const base = if (slash) |index| path[index + 1 ..] else path;
+    return std.fmt.allocPrintSentinel(allocator, "-{s}", .{base}, 0);
+}
+
 pub fn run(io: std.Io, allocator: std.mem.Allocator, context: *const common.Context, rule: *const common.Rule, session: *pam.Session) RunError!c_int {
     var z_args = std.ArrayList([:0]u8).empty;
     defer {
@@ -659,6 +691,22 @@ pub fn run(io: std.Io, allocator: std.mem.Allocator, context: *const common.Cont
         argv.append(allocator, z.ptr) catch return error.OutOfMemory;
     }
     argv.append(allocator, null) catch return error.OutOfMemory;
+    // The path to execute is kept apart from argv[0], which a login shell renames.
+    const command = allocator.dupeZ(u8, context.command[0]) catch return error.OutOfMemory;
+    defer allocator.free(command);
+    if (context.login) {
+        const name = loginArgv0(allocator, context.command[0]) catch return error.OutOfMemory;
+        z_args.append(allocator, name) catch {
+            allocator.free(name);
+            return error.OutOfMemory;
+        };
+        argv.items[0] = name.ptr;
+    }
+    const home: ?[:0]u8 = if (context.login)
+        allocator.dupeZ(u8, context.target_home) catch return error.OutOfMemory
+    else
+        null;
+    defer if (home) |value| allocator.free(value);
     const target_name = allocator.dupeZ(u8, context.target_name) catch return error.OutOfMemory;
     defer allocator.free(target_name);
 
@@ -698,10 +746,12 @@ pub fn run(io: std.Io, allocator: std.mem.Allocator, context: *const common.Cont
         terminal.restore(context);
         return error.ForkFailed;
     }
-    if (pid == 0) runChild(context, rule, &env, &fds, argv.items.ptr, target_name.ptr, if (pty) |*device| device else null);
+    if (pid == 0) runChild(context, rule, &env, &fds, argv.items.ptr, command.ptr, target_name.ptr, if (home) |value| value.ptr else null, if (pty) |*device| device else null);
     common.signals.forwardTo(@intCast(pid));
 
     _ = c.close(fds[1]);
+    var rule_buf: [32]u8 = undefined;
+    const rule_detail = std.fmt.bufPrint(&rule_buf, "rule {d}", .{rule.line}) catch "rule";
     switch (readExecStatus(fds[0])) {
         .succeeded => if (shouldLogSuccess(rule)) common.audit.record(.{
             .priority = .info,
@@ -710,16 +760,17 @@ pub fn run(io: std.Io, allocator: std.mem.Allocator, context: *const common.Cont
             .target = context.target_name,
             .tty = tty,
             .command = context.command,
+            .detail = rule_detail,
         }),
         .failed => |exec_status| {
-            var detail_buf: [32]u8 = undefined;
+            var detail_buf: [64]u8 = undefined;
             common.audit.record(.{
                 .kind = "start failed",
                 .user = context.user,
                 .target = context.target_name,
                 .tty = tty,
                 .command = context.command,
-                .detail = std.fmt.bufPrint(&detail_buf, "exec status {d}", .{exec_status}) catch "exec failed",
+                .detail = std.fmt.bufPrint(&detail_buf, "rule {d} exec status {d}", .{ rule.line, exec_status }) catch "exec failed",
             });
         },
         .protocol_failure => common.audit.record(.{
@@ -921,6 +972,17 @@ test "exec status pipe distinguishes EOF, full status, and success" {
     _ = c.close(fds[1]);
     try std.testing.expectEqual(@as(u8, 127), readExecStatus(fds[0]).failed);
     _ = c.close(fds[0]);
+}
+
+test "a login shell is renamed with a leading dash" {
+    const allocator = std.testing.allocator;
+    const absolute = try loginArgv0(allocator, "/bin/zsh");
+    defer allocator.free(absolute);
+    try std.testing.expectEqualStrings("-zsh", absolute);
+
+    const bare = try loginArgv0(allocator, "sh");
+    defer allocator.free(bare);
+    try std.testing.expectEqualStrings("-sh", bare);
 }
 
 test "wait status preserves exits and signals" {

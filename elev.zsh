@@ -8,6 +8,9 @@ _elev() {
         '(-h --help)'{-h,--help}'[show help]' \
         '(-k --reset-timestamp)'{-k,--reset-timestamp}'[invalidate cached authentication]' \
         '(-K --reset-all-timestamps)'{-K,--reset-all-timestamps}'[invalidate every cached authentication]' \
+        '(-s --shell -i --login)'{-s,--shell}"[run the target user's shell]" \
+        '(-i --login -s --shell)'{-i,--login}"[run the target user's shell as a login shell]" \
+        '(-C --check)'{-C-,--check=-}'[check a policy file and exit]::file:_files' \
         '*::arguments: _normal'
 }
 
