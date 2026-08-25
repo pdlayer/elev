@@ -77,9 +77,10 @@ Units: \fBm\fR (minutes), \fBh\fR (hours), \fBd\fR (days). Example: \fBpersist=1
 If no duration is specified, \fBelev\fR uses \fB5m\fR.
 Cached credentials are only trusted when the timestamp file lives in a
 root-owned runtime directory that is not writable by group or others.
-Each timestamp is scoped to the invoking user, TTY, target user, matched rule,
-and command line, so one cached authentication does not unlock unrelated
-\fBpersist\fR rules.
+Each timestamp is scoped to the invoking user, TTY, and target user, so one
+cached authentication covers every command the user is authorized for under
+that target. Rules without
+\fBpersist\fR never reuse a cached credential.
 For non-TTY invocations, persistence is disabled entirely to avoid sharing a
 single cache across unrelated background sessions.
 The default runtime directory is \fB/var/run/elev\fR, but distributors may

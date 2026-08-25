@@ -25,8 +25,9 @@ The child process drops privileges, sanitizes the environment, and executes the
 target command.
 .IP \(bu 3
 Authentication persistence is limited to real TTY sessions, stored in a
-root-owned runtime directory, and scoped to the target user, matched rule, and
-command line. Bare \fBpersist\fR rules default to 5 minutes.
+root-owned runtime directory, and scoped to the invoking and target user, so a
+single authentication covers every command the user is authorized for under
+that target. Bare \fBpersist\fR rules default to 5 minutes.
 .IP \(bu 3
 Before policy is consulted, elev attempts to resolve the requested command using
 its fixed \fBPATH\fR or the current directory and textually normalizes path

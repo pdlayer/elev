@@ -159,7 +159,7 @@ pub fn main(init: std.process.Init) !void {
     var rule_buf: [32]u8 = undefined;
     const rule_detail = std.fmt.bufPrint(&rule_buf, "rule {d}", .{match.line}) catch "rule";
 
-    const scope_data = pam.serializeCacheScope(allocator, &context, match) catch {
+    const scope_data = pam.serializeCacheScope(allocator, &context) catch {
         try writeAll(init.io, std.Io.File.stderr(), "elev: calloc\n");
         std.process.exit(1);
     };

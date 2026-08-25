@@ -635,26 +635,17 @@ fn field(out: *std.ArrayList(u8), allocator: std.mem.Allocator, value: ?[]const 
     try out.append(allocator, '\n');
 }
 
-pub fn serializeCacheScope(allocator: std.mem.Allocator, context: *const common.Context, rule: *const common.Rule) ![]u8 {
+/// Like sudo's per-terminal timestamp, the cache is tied to the invoking
+/// identity and the target user, not to a particular command or rule. One
+/// successful authentication therefore covers every command the user is
+/// authorized for under the same target, while a cache obtained for one target
+/// user does not silently satisfy a different one.
+pub fn serializeCacheScope(allocator: std.mem.Allocator, context: *const common.Context) ![]u8 {
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
+    try field(&out, allocator, context.user);
     try field(&out, allocator, context.target_name);
-    // A group and a user can share a name, and a rule's authentication
-    // requirements are part of what was authorized.
-    try field(&out, allocator, if (rule.is_group) "group" else "user");
-    try field(&out, allocator, rule.who);
-    try field(&out, allocator, rule.as_user);
-    try field(&out, allocator, rule.cmd);
-    try field(&out, allocator, rule.deny_cmd);
-    for (rule.args[0..rule.argc]) |arg| try field(&out, allocator, arg);
-    try field(&out, allocator, null);
-    var flags_buf: [64]u8 = undefined;
-    const flags = std.fmt.bufPrint(&flags_buf, "persist={d} nopass={d}", .{
-        rule.persist,
-        @intFromBool(rule.nopass),
-    }) catch return error.OutOfMemory;
-    try field(&out, allocator, flags);
-    for (context.command) |arg| try field(&out, allocator, arg);
+    try field(&out, allocator, "identity-v1");
     return out.toOwnedSlice(allocator);
 }
 
@@ -682,29 +673,28 @@ test "secure cleanup wipes the full allocation capacity" {
     try std.testing.expectEqualSlices(u8, &([_]u8{0} ** 32), &allocation);
 }
 
-test "persistence scope serialization distinguishes subjects and requirements" {
-    var rule = common.Rule{ .rule_type = .permit, .who = @constCast("alice"), .as_user = @constCast("root"), .cmd = @constCast("/bin/id") };
-    rule.args[0] = @constCast("-u");
-    rule.argc = 1;
+test "persistence scope is identity-based, not command-based" {
     const context = common.Context{ .user = "alice", .target_name = "root", .command = &.{ "/bin/id", "-u" } };
-    const got = try serializeCacheScope(std.testing.allocator, &context, &rule);
+    const got = try serializeCacheScope(std.testing.allocator, &context);
     defer std.testing.allocator.free(got);
-    try std.testing.expectEqualStrings(
-        "4:root\n4:user\n5:alice\n4:root\n7:/bin/id\n0:\n2:-u\n0:\n18:persist=0 nopass=0\n7:/bin/id\n2:-u\n",
-        got,
-    );
+    try std.testing.expectEqualStrings("5:alice\n4:root\n11:identity-v1\n", got);
 
-    var group = rule;
-    group.is_group = true;
-    const grouped = try serializeCacheScope(std.testing.allocator, &context, &group);
-    defer std.testing.allocator.free(grouped);
-    try std.testing.expect(!std.mem.eql(u8, got, grouped));
+    // The command line and matched rule must not influence the cache key, so a
+    // single authentication covers every command the user is authorized for.
+    const other_cmd = common.Context{ .user = "alice", .target_name = "root", .command = &.{ "/bin/whoami" } };
+    const other = try serializeCacheScope(std.testing.allocator, &other_cmd);
+    defer std.testing.allocator.free(other);
+    try std.testing.expectEqualStrings(got, other);
 
-    var relaxed = rule;
-    relaxed.nopass = true;
-    const without_password = try serializeCacheScope(std.testing.allocator, &context, &relaxed);
-    defer std.testing.allocator.free(without_password);
-    try std.testing.expect(!std.mem.eql(u8, got, without_password));
+    const other_user = common.Context{ .user = "bob", .target_name = "root", .command = &.{ "/bin/id", "-u" } };
+    const as_other_user = try serializeCacheScope(std.testing.allocator, &other_user);
+    defer std.testing.allocator.free(as_other_user);
+    try std.testing.expect(!std.mem.eql(u8, got, as_other_user));
+
+    const other_target = common.Context{ .user = "alice", .target_name = "bob", .command = &.{ "/bin/id", "-u" } };
+    const as_other_target = try serializeCacheScope(std.testing.allocator, &other_target);
+    defer std.testing.allocator.free(as_other_target);
+    try std.testing.expect(!std.mem.eql(u8, got, as_other_target));
 }
 
 test "persistence username hash is fixed-width lowercase hex" {

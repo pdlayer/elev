@@ -40,8 +40,9 @@ executed, depending on the policy. Authentication can be cached using the
 \fBpersist\fR option (see \fBelev\fR(5)).
 Persistence is only reused for invocations attached to a real TTY; non-TTY
 invocations always require fresh authentication.
-Cached authentication is scoped to the target user, matched rule, and command
-line.
+Cached authentication is scoped to the invoking and target user, so a single
+authentication covers every command the user is authorized for under that
+target.
 .PP
 Commands may be invoked either as paths or as bare command names.
 When resolution succeeds, a bare name is found through \fBelev\fR's fixed
