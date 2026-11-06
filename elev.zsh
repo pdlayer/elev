@@ -2,6 +2,7 @@
 
 _elev() {
     _arguments -S \
+        '(-l --list)'{-l,--list}'[list applicable policy rules]' \
         '(-u --user)'{-u,--user}'[run the command as user]:user:_users' \
         '(-n --non-interactive)'{-n,--non-interactive}'[never prompt; fail if a password is needed]' \
         '(-v --version)'{-v,--version}'[show version]' \

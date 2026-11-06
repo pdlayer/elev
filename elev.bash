@@ -24,7 +24,7 @@ _elev() {
     fi
 
     if [[ "$cur" == -* ]]; then
-        COMPREPLY=( $(compgen -W "-u -n -v -h -k -K -s -i -C --user --non-interactive --version --help --reset-timestamp --reset-all-timestamps --shell --login --check" -- "$cur") )
+        COMPREPLY=( $(compgen -W "-u -n -v -h -k -K -s -i -l -C --list --user --non-interactive --version --help --reset-timestamp --reset-all-timestamps --shell --login --check" -- "$cur") )
         return 0
     fi
 

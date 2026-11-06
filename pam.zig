@@ -2,22 +2,7 @@ const std = @import("std");
 const common = @import("common.zig");
 const pam = @import("pam");
 
-pub const c = @cImport({
-    @cDefine("_FORTIFY_SOURCE", "0");
-    @cInclude("dirent.h");
-    @cInclude("errno.h");
-    @cInclude("fcntl.h");
-    @cInclude("limits.h");
-    @cInclude("stdio.h");
-    @cInclude("stdlib.h");
-    @cInclude("string.h");
-    @cInclude("sys/file.h");
-    @cInclude("sys/stat.h");
-    @cInclude("sys/wait.h");
-    @cInclude("termios.h");
-    @cInclude("time.h");
-    @cInclude("unistd.h");
-});
+pub const c = @import("elev_c");
 
 pub const Error = error{ AuthenticationFailed, AuthenticationCoordinationFailed, PasswordRequired, OutOfMemory, PersistenceFailed };
 
@@ -46,34 +31,30 @@ fn controllingTtyPath(io: std.Io, buf: [*c]u8, len: usize) bool {
         tty = c.ttyname(c.STDIN_FILENO);
     }
     const value = tty orelse return false;
-    const n = c.snprintf(buf, len, "%s", value);
-    return n >= 0 and @as(usize, @intCast(n)) < len;
+    const name = std.mem.span(value);
+    if (name.len >= len) return false;
+    @memcpy(buf[0..name.len], name);
+    buf[name.len] = 0;
+    return true;
 }
 
-fn restoreTerminal(fd: c_int, old: *const std.posix.termios, changed: bool) void {
+fn restoreTerminal(io: std.Io, fd: c_int, old: *const std.posix.termios, changed: bool) void {
     if (!changed) return;
-    std.posix.tcsetattr(fd, .NOW, old.*) catch {};
-    _ = c.fputc('\n', c.stderr);
-    _ = c.fflush(c.stderr);
+    common.terminalSet(fd, .NOW, old.*) catch {};
+    std.Io.File.stderr().writeStreamingAll(io, "\n") catch {};
 }
 
 fn wipeAllocation(allocation: []u8) void {
     std.crypto.secureZero(u8, @volatileCast(allocation));
 }
 
-fn wipeAndFree(line: [*c]u8, capacity: usize) void {
-    if (line == null) return;
-    wipeAllocation(line[0..capacity]);
-    c.free(line);
-}
-
 const OwnedLine = struct {
-    ptr: [*c]u8,
+    allocation: []u8,
     bytes: []u8,
-    capacity: usize,
 
     fn deinit(self: *OwnedLine) void {
-        wipeAndFree(self.ptr, self.capacity);
+        wipeAllocation(self.allocation);
+        std.heap.c_allocator.free(self.allocation);
         self.* = undefined;
     }
 };
@@ -111,8 +92,9 @@ fn readLine(io: std.Io, echo: bool, prompt: ?[*:0]const u8) ?OwnedLine {
     defer if (fd != c.STDIN_FILENO) {
         _ = c.close(fd);
     };
-    const storage: [*c]u8 = @ptrCast(c.calloc(max_password + 1, 1) orelse return null);
-    var line = OwnedLine{ .ptr = storage, .bytes = storage[0..0], .capacity = max_password + 1 };
+    const storage = std.heap.c_allocator.alloc(u8, max_password + 1) catch return null;
+    @memset(storage, 0);
+    var line = OwnedLine{ .allocation = storage, .bytes = storage[0..0] };
 
     common.signals.watch(&common.signals.on_prompt);
     defer common.signals.unwatch(&common.signals.on_prompt);
@@ -120,29 +102,28 @@ fn readLine(io: std.Io, echo: bool, prompt: ?[*:0]const u8) ?OwnedLine {
         var old: std.posix.termios = undefined;
         var changed = false;
         if (!echo) {
-            old = std.posix.tcgetattr(fd) catch {
+            old = common.terminalGet(fd) catch {
                 line.deinit();
                 return null;
             };
             var new = old;
             new.lflag.ECHO = false;
-            std.posix.tcsetattr(fd, .FLUSH, new) catch {
+            common.terminalSet(fd, .FLUSH, new) catch {
                 line.deinit();
                 return null;
             };
             changed = true;
         }
         if (prompt) |p| {
-            if (c.fputs(p, c.stderr) == c.EOF) {
-                restoreTerminal(fd, &old, changed);
+            std.Io.File.stderr().writeStreamingAll(io, std.mem.span(p)) catch {
+                restoreTerminal(io, fd, &old, changed);
                 line.deinit();
                 return null;
-            }
+            };
         }
-        _ = c.fflush(c.stderr);
 
         const outcome = readPasswordLine(fd, storage[0..max_password]);
-        restoreTerminal(fd, &old, changed);
+        restoreTerminal(io, fd, &old, changed);
         switch (outcome) {
             .line => |len| {
                 line.bytes = storage[0..len];
@@ -187,24 +168,21 @@ fn userHash(user: []const u8, out: *[17]u8) [:0]const u8 {
 
 const max_name: usize = 256;
 
-/// A device name can contain '/', so the result is flattened into one component
-/// that cannot escape the runtime directory.
+/// Cache entries require an actual controlling terminal and are scoped to its
+/// session; stdin alone can refer to another terminal.
 fn persistName(io: std.Io, user: [*:0]const u8, scope: ?[*:0]const u8, out: *[max_name]u8) ?[:0]const u8 {
-    var raw: [c.PATH_MAX]u8 = undefined;
-    if (!controllingTtyPath(io, &raw, raw.len)) return null;
-    var tty: [*:0]u8 = @ptrCast(&raw);
-    if (c.strncmp(tty, "/dev/", 5) == 0) tty += 5;
+    _ = io;
+    const fd = std.posix.openat(std.posix.AT.FDCWD, "/dev/tty", .{ .CLOEXEC = true }, 0) catch return null;
+    defer _ = c.close(fd);
+    const session = c.tcgetsid(fd);
+    if (session <= 0 or session != c.getsid(0)) return null;
     var user_hash_buf: [17]u8 = undefined;
     const user_hash = userHash(std.mem.span(user), &user_hash_buf);
     const scoped: ?[]const u8 = if (scope) |s| if (s[0] != 0) std.mem.span(s) else null else null;
-    const written = if (scoped) |s|
-        std.fmt.bufPrintZ(out, "{s}_{s}_{s}", .{ user_hash, std.mem.span(tty), s }) catch return null
+    return if (scoped) |s|
+        std.mem.printSentinel(out, "{s}_session-{d}_{s}", .{ user_hash, session, s }, 0) catch null
     else
-        std.fmt.bufPrintZ(out, "{s}_{s}", .{ user_hash, std.mem.span(tty) }) catch return null;
-    for (out[0..written.len]) |*ch| {
-        if (ch.* == '/') ch.* = '_';
-    }
-    return out[0..written.len :0];
+        std.mem.printSentinel(out, "{s}_session-{d}", .{ user_hash, session }, 0) catch null;
 }
 
 fn validPersistFile(st: *const c.struct_stat) bool {
@@ -267,17 +245,17 @@ fn controllingTtyDevice(io: std.Io) ?c.dev_t {
 /// The device number already identifies the terminal; splitting it into major and
 /// minor needs a Linux-only header.
 fn deviceKey(device: c.dev_t) u64 {
-    return @as(std.meta.Int(.unsigned, @bitSizeOf(c.dev_t)), @bitCast(device));
+    return @as(@Int(.unsigned, @bitSizeOf(c.dev_t)), @bitCast(device));
 }
 
 fn authLockName(io: std.Io, user: []const u8, out: *[max_name]u8) Error![:0]const u8 {
     const device = controllingTtyDevice(io) orelse return error.AuthenticationCoordinationFailed;
     var user_hash_buf: [17]u8 = undefined;
     const user_hash = userHash(user, &user_hash_buf);
-    return std.fmt.bufPrintZ(out, "auth_{s}_{x}", .{
+    return std.mem.printSentinel(out, "auth_{s}_{x}", .{
         user_hash,
         deviceKey(device),
-    }) catch return error.AuthenticationCoordinationFailed;
+    }, 0) catch return error.AuthenticationCoordinationFailed;
 }
 
 const AuthLock = struct {
@@ -343,19 +321,18 @@ fn acquireBounded(lock: *AuthLock, budget_ms: u64) Error!void {
     }
 }
 
-fn acquireWithNotice(lock: *AuthLock) Error!void {
+fn acquireWithNotice(io: std.Io, lock: *AuthLock) Error!void {
     if (try lock.tryAcquire()) return;
     // A silent wait is indistinguishable from a hang.
-    _ = c.fputs("elev: waiting for another authentication on this terminal\n", c.stderr);
-    _ = c.fflush(c.stderr);
+    std.Io.File.stderr().writeStreamingAll(io, "elev: waiting for another authentication on this terminal\n") catch {};
     return acquireBounded(lock, auth_lock_wait_ms);
 }
 
-fn coordinateAuthentication(dir_fd: c_int, name: []const u8, expected_uid: c.uid_t, flow: anytype, wait: bool) Error!void {
+fn coordinateAuthentication(io: std.Io, dir_fd: c_int, name: []const u8, expected_uid: c.uid_t, flow: anytype, wait: bool) Error!void {
     var lock = try AuthLock.openIn(dir_fd, name, expected_uid);
     defer lock.deinit();
     if (wait) {
-        try acquireWithNotice(&lock);
+        try acquireWithNotice(io, &lock);
     } else if (!try lock.tryAcquire()) {
         // Another conversation owns this terminal and waiting is not allowed.
         return error.PasswordRequired;
@@ -450,7 +427,7 @@ fn unlinkMatching(dir_fd: c_int, prefix: []const u8) Error!void {
 }
 
 fn reset(io: std.Io, allocator: std.mem.Allocator, user: []const u8, all: bool) Error!void {
-    const user_z = allocator.dupeZ(u8, user) catch return error.OutOfMemory;
+    const user_z = allocator.dupeSentinel(u8, user, 0) catch return error.OutOfMemory;
     defer allocator.free(user_z);
     var user_hash_buf: [17]u8 = undefined;
     const user_hash = userHash(user, &user_hash_buf);
@@ -460,17 +437,17 @@ fn reset(io: std.Io, allocator: std.mem.Allocator, user: []const u8, all: bool) 
     var prefix_buf: [max_name]u8 = undefined;
     var prefix: []const u8 = "";
     if (all) {
-        prefix = std.fmt.bufPrint(&prefix_buf, "{s}_", .{user_hash}) catch return error.PersistenceFailed;
+        prefix = std.mem.print(&prefix_buf, "{s}_", .{user_hash}) catch return error.PersistenceFailed;
     } else {
         var name_buf: [max_name]u8 = undefined;
         if (persistName(io, user_z.ptr, null, &name_buf)) |name| {
-            prefix = std.fmt.bufPrint(&prefix_buf, "{s}_", .{name}) catch return error.PersistenceFailed;
+            prefix = std.mem.print(&prefix_buf, "{s}_", .{name}) catch return error.PersistenceFailed;
             try unlinkEntry(dir.fd, name.ptr);
         }
     }
     if (prefix.len != 0) try unlinkMatching(dir.fd, prefix);
     var notty_buf: [max_name]u8 = undefined;
-    const notty = std.fmt.bufPrintZ(&notty_buf, "{s}_notty", .{user_hash}) catch return error.PersistenceFailed;
+    const notty = std.mem.printSentinel(&notty_buf, "{s}_notty", .{user_hash}, 0) catch return error.PersistenceFailed;
     try unlinkEntry(dir.fd, notty.ptr);
 }
 
@@ -502,9 +479,9 @@ fn conversation(_: std.mem.Allocator, messages: pam.Messages, app: *AppState) an
             }
             var prompt_buf: [4096]u8 = undefined;
             const text = if (std.mem.eql(u8, prompt.message, "Password: ") or std.mem.eql(u8, prompt.message, "Password:"))
-                try std.fmt.bufPrintZ(&prompt_buf, "Password for {s}: ", .{app.user})
+                try std.mem.printSentinel(&prompt_buf, "Password for {s}: ", .{app.user}, 0)
             else
-                try std.fmt.bufPrintZ(&prompt_buf, "{s}", .{prompt.message});
+                try std.mem.printSentinel(&prompt_buf, "{s}", .{prompt.message}, 0);
             var answer = readLine(app.io, false, text.ptr) orelse return error.Abort;
             defer answer.deinit();
             try prompt.respond(answer.bytes);
@@ -514,19 +491,19 @@ fn conversation(_: std.mem.Allocator, messages: pam.Messages, app: *AppState) an
                 app.refused_prompt = true;
                 return error.PromptRefused;
             }
-            const prompt_z = try std.heap.c_allocator.dupeZ(u8, prompt.message);
+            const prompt_z = try std.heap.c_allocator.dupeSentinel(u8, prompt.message, 0);
             defer std.heap.c_allocator.free(prompt_z);
             var answer = readLine(app.io, true, prompt_z.ptr) orelse return error.Abort;
             defer answer.deinit();
             try prompt.respond(answer.bytes);
         },
         .error_msg => |text| {
-            _ = c.fprintf(c.stderr, "%.*s\n", @as(c_int, @intCast(text.len)), text.ptr);
-            _ = c.fflush(c.stderr);
+            std.Io.File.stderr().writeStreamingAll(app.io, text) catch {};
+            std.Io.File.stderr().writeStreamingAll(app.io, "\n") catch {};
         },
         .text_info => |text| {
-            _ = c.fprintf(c.stdout, "%.*s\n", @as(c_int, @intCast(text.len)), text.ptr);
-            _ = c.fflush(c.stdout);
+            std.Io.File.stdout().writeStreamingAll(app.io, text) catch {};
+            std.Io.File.stdout().writeStreamingAll(app.io, "\n") catch {};
         },
     };
 }
@@ -581,6 +558,16 @@ const AuthFlow = struct {
     }
 };
 
+fn persistenceForRule(nopass: bool, persist: c_long) c_long {
+    return if (nopass) 0 else persist;
+}
+
+test "nopass rules cannot create or renew authentication cache entries" {
+    try std.testing.expectEqual(@as(c_long, 0), persistenceForRule(true, 300));
+    try std.testing.expectEqual(@as(c_long, 300), persistenceForRule(false, 300));
+    try std.testing.expectEqual(@as(c_long, 0), persistenceForRule(false, 0));
+}
+
 pub fn authenticate(
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -591,9 +578,9 @@ pub fn authenticate(
     persist: c_long,
     non_interactive: bool,
 ) Error!Session {
-    const user_z = allocator.dupeZ(u8, user) catch return error.OutOfMemory;
+    const user_z = allocator.dupeSentinel(u8, user, 0) catch return error.OutOfMemory;
     errdefer allocator.free(user_z);
-    const key_z = allocator.dupeZ(u8, key) catch return error.OutOfMemory;
+    const key_z = allocator.dupeSentinel(u8, key, 0) catch return error.OutOfMemory;
     defer allocator.free(key_z);
     const app = allocator.create(AppState) catch return error.OutOfMemory;
     errdefer allocator.destroy(app);
@@ -610,7 +597,7 @@ pub fn authenticate(
         const tty_z: [:0]const u8 = tty[0..tty_len :0];
         client.setItem(.{ .tty = tty_z }) catch return error.AuthenticationFailed;
     }
-    var flow = AuthFlow{ .io = io, .client = &client, .app = app, .user = user_z.ptr, .key = key_z.ptr, .data = data, .persist = persist };
+    var flow = AuthFlow{ .io = io, .client = &client, .app = app, .user = user_z.ptr, .key = key_z.ptr, .data = data, .persist = persistenceForRule(nopass, persist) };
     const skip_initial = nopass or flow.persistValid();
     if (skip_initial) {
         try flow.finish(true);
@@ -621,7 +608,7 @@ pub fn authenticate(
         const lock_name = try authLockName(io, user, &lock_name_buf);
         // The lock covers the conversation, session setup and cache publication,
         // and is released before execution.run can fork or exec.
-        try coordinateAuthentication(dir.fd, lock_name, 0, &flow, !non_interactive);
+        try coordinateAuthentication(io, dir.fd, lock_name, 0, &flow, !non_interactive);
     }
     return .{ .allocator = allocator, .app = app, .state = state, .client = client };
 }
@@ -629,7 +616,7 @@ pub fn authenticate(
 fn field(out: *std.ArrayList(u8), allocator: std.mem.Allocator, value: ?[]const u8) !void {
     const bytes = value orelse "";
     var len_buf: [32]u8 = undefined;
-    const prefix = try std.fmt.bufPrint(&len_buf, "{d}:", .{bytes.len});
+    const prefix = try std.mem.print(&len_buf, "{d}:", .{bytes.len});
     try out.appendSlice(allocator, prefix);
     try out.appendSlice(allocator, bytes);
     try out.append(allocator, '\n');
@@ -645,7 +632,7 @@ pub fn serializeCacheScope(allocator: std.mem.Allocator, context: *const common.
     errdefer out.deinit(allocator);
     try field(&out, allocator, context.user);
     try field(&out, allocator, context.target_name);
-    try field(&out, allocator, "identity-v1");
+    try field(&out, allocator, "identity-v2");
     return out.toOwnedSlice(allocator);
 }
 
@@ -665,23 +652,23 @@ pub fn buildCacheScope(bytes: []const u8, out: *[17]u8) []const u8 {
 }
 
 test "secure cleanup wipes the full allocation capacity" {
-    var allocation: [32]u8 = [_]u8{0xa5} ** 32;
+    var allocation: [32]u8 = @splat(0xa5);
     @memcpy(allocation[0..6], "secret");
     const logical = allocation[0..6];
     try std.testing.expectEqualStrings("secret", logical);
     wipeAllocation(&allocation);
-    try std.testing.expectEqualSlices(u8, &([_]u8{0} ** 32), &allocation);
+    try std.testing.expectEqualSlices(u8, &@as([32]u8, @splat(0)), &allocation);
 }
 
 test "persistence scope is identity-based, not command-based" {
     const context = common.Context{ .user = "alice", .target_name = "root", .command = &.{ "/bin/id", "-u" } };
     const got = try serializeCacheScope(std.testing.allocator, &context);
     defer std.testing.allocator.free(got);
-    try std.testing.expectEqualStrings("5:alice\n4:root\n11:identity-v1\n", got);
+    try std.testing.expectEqualStrings("5:alice\n4:root\n11:identity-v2\n", got);
 
     // The command line and matched rule must not influence the cache key, so a
     // single authentication covers every command the user is authorized for.
-    const other_cmd = common.Context{ .user = "alice", .target_name = "root", .command = &.{ "/bin/whoami" } };
+    const other_cmd = common.Context{ .user = "alice", .target_name = "root", .command = &.{"/bin/whoami"} };
     const other = try serializeCacheScope(std.testing.allocator, &other_cmd);
     defer std.testing.allocator.free(other);
     try std.testing.expectEqualStrings(got, other);
@@ -701,7 +688,7 @@ test "persistence username hash is fixed-width lowercase hex" {
     var out: [17]u8 = undefined;
     const got = userHash("alice", &out);
     var expected_buf: [32]u8 = undefined;
-    const expected = try std.fmt.bufPrint(&expected_buf, "{x:0>16}", .{hashBytes("alice")});
+    const expected = try std.mem.print(&expected_buf, "{x:0>16}", .{hashBytes("alice")});
     try std.testing.expectEqual(@as(usize, 16), got.len);
     try std.testing.expectEqualStrings(expected, got);
     try std.testing.expectEqual(@as(u8, 0), out[16]);
@@ -742,13 +729,10 @@ fn testWriteByte(fd: c_int, value: u8) !void {
 }
 
 fn testReadByte(fd: c_int) !u8 {
-    var value: u8 = 0;
-    while (true) {
-        const n = c.read(fd, &value, 1);
-        if (n == 1) return value;
-        if (n < 0 and errnoPtr().* == c.EINTR) continue;
-        return error.TestUnexpectedResult;
-    }
+    var value: [1]u8 = undefined;
+    const count = std.posix.read(fd, &value) catch return error.TestUnexpectedResult;
+    if (count != value.len) return error.TestUnexpectedResult;
+    return value[0];
 }
 
 fn testWaitSuccess(pid: c.pid_t) !void {
@@ -764,14 +748,14 @@ const TestLockDir = struct {
     path: [:0]u8,
 
     fn init(allocator: std.mem.Allocator) !TestLockDir {
-        const template = try allocator.dupeZ(u8, "/tmp/elev-auth-test-XXXXXX");
+        const template = try allocator.dupeSentinel(u8, "/tmp/elev-auth-test-XXXXXX", 0);
         errdefer allocator.free(template);
         if (c.mkdtemp(template.ptr) == null) return error.TestUnexpectedResult;
         return .{ .path = template };
     }
 
     fn lockPath(self: *const TestLockDir, name: []const u8, out: *[c.PATH_MAX]u8) ![:0]const u8 {
-        return std.fmt.bufPrintZ(out, "{s}/{s}", .{ self.path, name });
+        return std.mem.printSentinel(out, "{s}/{s}", .{ self.path, name }, 0);
     }
 
     fn openFd(self: *const TestLockDir) !c_int {
@@ -787,7 +771,7 @@ const TestLockDir = struct {
         var it = dir.iterateAssumeFirstIteration();
         var path_buf: [c.PATH_MAX]u8 = undefined;
         while (it.next(std.testing.io) catch null) |entry| {
-            const path = std.fmt.bufPrintZ(&path_buf, "{s}/{s}", .{ self.path, entry.name }) catch continue;
+            const path = std.mem.printSentinel(&path_buf, "{s}/{s}", .{ self.path, entry.name }, 0) catch continue;
             _ = c.unlink(path.ptr);
         }
         dir.close(std.testing.io);
@@ -889,7 +873,7 @@ test "waiting authentication rechecks persistence after acquiring lock" {
         _ = c.close(result[0]);
         _ = testReadByte(start[0]) catch c._exit(2);
         var flow = TestAuthFlow{ .marker = marker_path.ptr, .result_fd = result[1] };
-        coordinateAuthentication(dir_fd, "shared", c.getuid(), &flow, true) catch c._exit(3);
+        coordinateAuthentication(std.testing.io, dir_fd, "shared", c.getuid(), &flow, true) catch c._exit(3);
         c._exit(0);
     }
     var owner = try AuthLock.openIn(dir_fd, "shared", c.getuid());
@@ -911,7 +895,7 @@ test "authentication lock is released on error path" {
     var marker_buf: [c.PATH_MAX]u8 = undefined;
     const marker_path = try temp.lockPath("absent", &marker_buf);
     var flow = TestAuthFlow{ .marker = marker_path.ptr, .result_fd = -1, .fail = true };
-    try std.testing.expectError(error.AuthenticationFailed, coordinateAuthentication(dir_fd, "error", c.getuid(), &flow, true));
+    try std.testing.expectError(error.AuthenticationFailed, coordinateAuthentication(std.testing.io, dir_fd, "error", c.getuid(), &flow, true));
     var next = try AuthLock.openIn(dir_fd, "error", c.getuid());
     defer next.deinit();
     try std.testing.expect(try next.tryAcquire());
@@ -932,7 +916,7 @@ test "a non-interactive invocation refuses to wait behind another conversation" 
     var flow = TestAuthFlow{ .marker = marker_path.ptr, .result_fd = -1 };
     try std.testing.expectError(
         error.PasswordRequired,
-        coordinateAuthentication(dir_fd, "busy", c.getuid(), &flow, false),
+        coordinateAuthentication(std.testing.io, dir_fd, "busy", c.getuid(), &flow, false),
     );
 }
 

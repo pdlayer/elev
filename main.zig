@@ -5,11 +5,7 @@ const execution = @import("execution.zig");
 const pam = @import("pam.zig");
 const util = @import("util.zig");
 
-const c = @cImport({
-    @cInclude("getopt.h");
-    @cInclude("pwd.h");
-    @cInclude("unistd.h");
-});
+const c = @import("elev_c");
 
 const Options = struct {
     target_user: []const u8 = "root",
@@ -19,6 +15,7 @@ const Options = struct {
     non_interactive: bool = false,
     mode: common.Mode = .command,
     check: bool = false,
+    list: bool = false,
     check_path: []const u8 = common.config_path,
     owned_check_path: ?[]u8 = null,
     command: []const []const u8 = &.{},
@@ -90,6 +87,7 @@ pub fn main(init: std.process.Init) !void {
     _ = util;
 
     if (options.check) std.process.exit(try runCheck(init.io, allocator, &options));
+    if (options.list) std.process.exit(try runList(init.io, allocator, &options));
 
     const current = c.getpwuid(c.getuid()) orelse {
         try writeAll(init.io, std.Io.File.stderr(), "elev: getpwuid\n");
@@ -151,13 +149,13 @@ pub fn main(init: std.process.Init) !void {
             .target = context.target_name,
             .tty = tty,
             .command = context.command,
-            .detail = std.fmt.bufPrint(&detail_buf, "deny rule {d}", .{match.line}) catch "deny rule",
+            .detail = std.mem.print(&detail_buf, "deny rule {d}", .{match.line}) catch "deny rule",
         });
         try writeAll(init.io, std.Io.File.stderr(), "elev: access denied\n");
         std.process.exit(1);
     }
     var rule_buf: [32]u8 = undefined;
-    const rule_detail = std.fmt.bufPrint(&rule_buf, "rule {d}", .{match.line}) catch "rule";
+    const rule_detail = std.mem.print(&rule_buf, "rule {d}", .{match.line}) catch "rule";
 
     const scope_data = pam.serializeCacheScope(allocator, &context) catch {
         try writeAll(init.io, std.Io.File.stderr(), "elev: calloc\n");
@@ -248,7 +246,7 @@ fn runCheck(io: std.Io, allocator: std.mem.Allocator, options: *const Options) !
     defer rules.deinit(allocator);
 
     var line: [common.max_path + 64]u8 = undefined;
-    try writeAll(io, stdout, std.fmt.bufPrint(&line, "elev: {s}: ok, {d} rules\n", .{
+    try writeAll(io, stdout, std.mem.print(&line, "elev: {s}: ok, {d} rules\n", .{
         options.check_path,
         rules.items.items.len,
     }) catch "elev: ok\n");
@@ -277,8 +275,66 @@ fn runCheck(io: std.Io, allocator: std.mem.Allocator, options: *const Options) !
         "permit nopass"
     else
         "permit";
-    try writeAll(io, stdout, std.fmt.bufPrint(&line, "{s} (rule {d})\n", .{ verdict, match.line }) catch "\n");
+    try writeAll(io, stdout, std.mem.print(&line, "{s} (rule {d})\n", .{ verdict, match.line }) catch "\n");
     return if (match.rule_type == .deny) 1 else 0;
+}
+
+/// Escape arbitrary policy bytes so every rule occupies exactly one line.
+fn writeQuoted(writer: *std.Io.Writer, value: []const u8) !void {
+    const hex = "0123456789abcdef";
+    try writer.writeByte('"');
+    for (value) |byte| {
+        if (byte >= 0x20 and byte < 0x7f and byte != '"' and byte != '\\') {
+            try writer.writeByte(byte);
+        } else {
+            try writer.writeAll(&.{ '\\', 'x', hex[byte >> 4], hex[byte & 15] });
+        }
+    }
+    try writer.writeByte('"');
+}
+
+fn listRule(writer: *std.Io.Writer, rule: *const common.Rule) !void {
+    try writer.print("{d} {s} as=", .{ rule.line, if (rule.rule_type == .permit) "permit" else "deny" });
+    try writeQuoted(writer, rule.as_user);
+    if (rule.rule_type == .permit) try writer.print(" auth={s}", .{if (rule.nopass) "nopass" else "pam"});
+    try writer.writeAll(" cmd=");
+    if (rule.cmd) |cmd| try writeQuoted(writer, cmd) else try writer.writeByte('*');
+    for (rule.args[0..rule.argc]) |arg| {
+        try writer.writeAll(" arg=");
+        try writeQuoted(writer, arg.?);
+    }
+    if (rule.trailing) try writer.writeAll(" args=...");
+    if (rule.deny_cmd) |denied| {
+        try writer.writeAll(" denycmd=");
+        try writeQuoted(writer, denied);
+    }
+    try writer.writeByte('\n');
+}
+
+fn listMatches(rule: *const common.Rule, context: *const common.Context, filter_target: bool) bool {
+    return config.matchSubject(rule, context) and
+        (!filter_target or std.mem.eql(u8, rule.as_user, "*") or std.mem.eql(u8, rule.as_user, context.target_name));
+}
+
+fn runList(io: std.Io, allocator: std.mem.Allocator, options: *const Options) !u8 {
+    var context = common.Context.init(allocator, options.target_user, &.{}, .command) catch {
+        try writeAll(io, std.Io.File.stderr(), "elev: list: user lookup failed\n");
+        return 1;
+    };
+    defer context.deinit(allocator);
+    var rules = config.parseConfig(allocator, common.config_path) catch |err| {
+        if (err != error.ReportedFatal) try writeAll(io, std.Io.File.stderr(), "elev: config: parse error\n");
+        return 1;
+    };
+    defer rules.deinit(allocator);
+    var output = std.Io.Writer.Allocating.init(allocator);
+    defer output.deinit();
+    for (rules.items.items) |*rule| {
+        if (!listMatches(rule, &context, options.owned_target_user != null)) continue;
+        try listRule(&output.writer, rule);
+    }
+    try writeAll(io, std.Io.File.stdout(), output.written());
+    return 0;
 }
 
 fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8) CliError!Options {
@@ -290,7 +346,7 @@ fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8) CliError!Op
     var c_argv = std.ArrayList([*c]u8).empty;
     defer c_argv.deinit(allocator);
     for (args) |arg| {
-        const z = allocator.dupeZ(u8, arg) catch return error.OutOfMemory;
+        const z = allocator.dupeSentinel(u8, arg, 0) catch return error.OutOfMemory;
         z_args.append(allocator, z) catch return error.OutOfMemory;
         c_argv.append(allocator, z.ptr) catch return error.OutOfMemory;
     }
@@ -312,18 +368,20 @@ fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8) CliError!Op
         .{ .name = "reset-all-timestamps", .has_arg = c.no_argument, .flag = null, .val = 'K' },
         .{ .name = "shell", .has_arg = c.no_argument, .flag = null, .val = 's' },
         .{ .name = "login", .has_arg = c.no_argument, .flag = null, .val = 'i' },
+        .{ .name = "list", .has_arg = c.no_argument, .flag = null, .val = 'l' },
         .{ .name = "check", .has_arg = c.optional_argument, .flag = null, .val = 'C' },
         .{ .name = null, .has_arg = 0, .flag = null, .val = 0 },
     };
     var shell = false;
     var login = false;
     while (true) {
-        const ch = c.getopt_long(@intCast(args.len), c_argv.items.ptr, "+nu:vhkKsiC::", &long_options, null);
+        const ch = c.getopt_long(@intCast(args.len), c_argv.items.ptr, "+nu:vhkKsilC::", &long_options, null);
         if (ch == -1) break;
         switch (ch) {
             'k' => result.reset_timestamp = true,
             'K' => result.reset_all_timestamps = true,
             'n' => result.non_interactive = true,
+            'l' => result.list = true,
             's' => shell = true,
             'i' => login = true,
             'C' => {
@@ -349,9 +407,11 @@ fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8) CliError!Op
     if (shell and login) return error.ConflictingModes;
     if (login) result.mode = .login else if (shell) result.mode = .shell;
     result.command = args[@intCast(c.optind)..];
+    if (result.list and (result.check or shell or login or result.reset_timestamp or
+        result.reset_all_timestamps or result.non_interactive or result.command.len != 0)) return error.InvalidOption;
     // A shell invocation supplies its own command, and --check only reads policy.
     if (result.mode != .command and result.command.len != 0) return error.UnexpectedCommand;
-    if (result.command.len == 0 and result.mode == .command and !result.check and
+    if (result.command.len == 0 and result.mode == .command and !result.check and !result.list and
         !result.reset_timestamp and !result.reset_all_timestamps)
         return error.MissingCommand;
     return result;
@@ -395,6 +455,7 @@ fn printHelp(io: std.Io, file: std.Io.File) !void {
             "  -s, --shell                 Run the target user's shell.\n" ++
             "  -i, --login                 Run it as a login shell, from the target's\n" ++
             "                              home directory.\n" ++
+            "  -l, --list                  List applicable policy rules.\n" ++
             "  -n, --non-interactive       Never prompt; fail if a password is needed.\n" ++
             "  -k, --reset-timestamp       Drop the current TTY authentication cache.\n" ++
             "  -K, --reset-all-timestamps  Drop all authentication caches for this user.\n" ++
@@ -402,6 +463,44 @@ fn printHelp(io: std.Io, file: std.Io.File) !void {
             "                              privilege. With a command, report whether it\n" ++
             "                              would be permitted.\n",
     );
+}
+
+test "list options reject commands and incompatible modes" {
+    const allocator = std.testing.allocator;
+    var list = try parseArgs(allocator, &.{ "elev", "--list", "-u", "root" });
+    defer list.deinit(allocator);
+    try std.testing.expect(list.list);
+    try std.testing.expectEqualStrings("root", list.target_user);
+    try std.testing.expectError(error.InvalidOption, parseArgs(allocator, &.{ "elev", "-l", "/bin/id" }));
+    try std.testing.expectError(error.InvalidOption, parseArgs(allocator, &.{ "elev", "-lC" }));
+    try std.testing.expectError(error.InvalidOption, parseArgs(allocator, &.{ "elev", "-ls" }));
+}
+
+test "list filters subjects and target and preserves rule order" {
+    var list = try config.parseRules(std.testing.allocator, "permit alice as root cmd /usr/bin/id\n" ++
+        "deny :ops as root cmd /usr/bin/id -u\n" ++
+        "permit bob as root cmd /usr/bin/id\n" ++
+        "permit alice as daemon cmd /usr/bin/env\n");
+    defer list.deinit(std.testing.allocator);
+    const groups = [_]?[]u8{@constCast("ops")};
+    const context = common.Context{ .user = "alice", .group_names = @constCast(&groups), .target_name = "root", .command = &.{} };
+    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer output.deinit();
+    for (list.items.items) |*rule| if (listMatches(rule, &context, true)) try listRule(&output.writer, rule);
+    try std.testing.expectEqualStrings("1 permit as=\"root\" auth=pam cmd=\"/usr/bin/id\"\n" ++
+        "2 deny as=\"root\" cmd=\"/usr/bin/id\" arg=\"-u\"\n", output.written());
+    try std.testing.expect(listMatches(&list.items.items[3], &context, false));
+}
+
+test "list output escapes control characters and quotes" {
+    var rule = common.Rule{ .rule_type = .permit, .line = 7, .who = @constCast("alice"), .as_user = @constCast("root"), .cmd = @constCast("/bin/id") };
+    rule.nopass = true;
+    rule.args[0] = @constCast("a\nb\"\\");
+    rule.argc = 1;
+    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer output.deinit();
+    try listRule(&output.writer, &rule);
+    try std.testing.expectEqualStrings("7 permit as=\"root\" auth=nopass cmd=\"/bin/id\" arg=\"a\\x0ab\\x22\\x5c\"\n", output.written());
 }
 
 test "native CLI uses getopt grouping, attached arguments, and stops at command" {

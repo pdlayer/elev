@@ -10,6 +10,9 @@ elev \- execute a command as another user
 .br
 .B elev
 \fB\-C\fR[\fIfile\fR] [\fB\-u\fR \fIuser\fR] [\fIcommand\fR [\fIargument\fR ...]]
+.br
+.B elev
+\fB\-l\fR [\fB\-u\fR \fIuser\fR]
 .SH DESCRIPTION
 .B elev
 allows a permitted user to execute a
@@ -73,6 +76,18 @@ themselves. When a command, \fB\-s\fR, or \fB\-i\fR is also given, the policy
 decision for the invoking user is printed as \fBdeny\fR, \fBpermit\fR, or
 \fBpermit nopass\fR, together with the line of the matching rule. No
 authentication is performed and no audit record is written.
+.TP
+.BR \-l ", " \-\-list
+Print rules whose subject matches the invoking user, in configuration order.
+Each line contains the rule number, permit or deny, target, authentication
+mode for permits, command and argument matchers. A bare \fBcmd=*\fR
+means any command. A \fBdenycmd=\fR field excludes the named command.
+Strings are quoted; control bytes, non-ASCII bytes, quotes and backslashes are
+encoded as \fB\\xHH\fR. With \fB-u\fR only rules for that target or \fB*\fR
+are shown. Without it all targets are shown. The list contains applicable
+rules, not final decisions: the last matching rule wins. Environment values
+and other rule options are omitted. No authentication or command execution
+occurs. An empty result produces no output and exits successfully.
 .TP
 .BR \-h ", " \-\-help
 Display command-line help with examples and exit.

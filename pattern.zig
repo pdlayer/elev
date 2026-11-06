@@ -274,11 +274,11 @@ fn closeSkippable(program: *const Program, states: *StateSet) void {
 fn regexMatch(text: []const u8, value: []const u8) bool {
     var program: Program = undefined;
     compile(text, &program) catch return false;
-    var current = StateSet.initEmpty();
+    var current = StateSet.empty;
     current.set(0);
     closeSkippable(&program, &current);
     for (value) |byte| {
-        var next = StateSet.initEmpty();
+        var next = StateSet.empty;
         var it = current.iterator(.{});
         while (it.next()) |state| {
             if (state == program.len) continue;
@@ -362,11 +362,23 @@ test "an argument longer than the pattern bound is still matched exactly" {
 }
 
 test "an overlong pattern is rejected instead of never matching" {
-    const long = "a+" ** (max_pattern_len / 2 + 1);
+    const long = repeatPair(max_pattern_len / 2 + 1);
     try std.testing.expectEqual(Kind.regex, classify(long));
     try std.testing.expectError(error.InvalidPattern, validate(long, .regex));
 
-    const limit = "a+" ** (max_pattern_len / 2);
+    const limit = repeatPair(max_pattern_len / 2);
     try validate(limit, .regex);
-    try std.testing.expect(matches(limit, .regex, "a" ** 600));
+    try std.testing.expect(matches(limit, .regex, &@as([600]u8, @splat('a'))));
+}
+
+fn repeatPair(comptime count: usize) *const [count * 2]u8 {
+    return comptime blk: {
+        var result: [count * 2]u8 = undefined;
+        for (0..count) |i| {
+            result[i * 2] = 'a';
+            result[i * 2 + 1] = '+';
+        }
+        const value = result;
+        break :blk &value;
+    };
 }

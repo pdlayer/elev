@@ -1,10 +1,15 @@
 .{
     .name = .elev,
     .version = "0.16.0",
+    .minimum_zig_version = "0.17.0",
     .dependencies = .{
+        .translate_c = .{
+            .url = "git+https://codeberg.org/ziglang/translate-c?ref=2.0.1#4f5ad374e50d1a98d3da79fa5d3bda9949103bf7",
+            .hash = "translate_c-2.0.1-Q_BUWmpOBwCIhy--up1q6cl3OlIQE86iJU8R-bZ01aPj",
+        },
         .zig_pam = .{
-            .url = "git+https://github.com/ashametrine/zig-pam#20d0658b51c0ef1bcf5a1737f73b4deb7ff7cf2c",
-            .hash = "zig_pam-0.1.0--cHVhmdZAAB2X_uNQpuo-CI_NT4YJBDWVo6WN8rlDxIp",
+            .url = "git+https://github.com/ashametrine/zig-pam#28bdbc14413475c2fad0447685efe2b466b553e2",
+            .hash = "zig_pam-0.2.1--cHVhn1gAADO09jEZGlPv4IdJdLlu6OCbQBwHteSzzZU",
         },
     },
     .paths = .{""},

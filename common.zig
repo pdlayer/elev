@@ -1,15 +1,37 @@
 const std = @import("std");
 
-pub const c = @cImport({
-    @cDefine("_FORTIFY_SOURCE", "0");
-    @cInclude("errno.h");
-    @cInclude("grp.h");
-    @cInclude("pwd.h");
-    @cInclude("stdlib.h");
-    @cInclude("sys/stat.h");
-    @cInclude("syslog.h");
-    @cInclude("unistd.h");
-});
+pub const c = @import("elev_c");
+
+// On Linux the kernel termios layout differs from libc's larger structure.
+// Call the kernel with Zig's linux.termios layout to avoid libc overwriting it.
+pub fn terminalGet(fd: c_int) !std.posix.termios {
+    if (@import("builtin").target.os.tag != .linux) return std.posix.tcgetattr(fd);
+    while (true) {
+        var state: std.posix.termios = undefined;
+        switch (std.os.linux.errno(std.os.linux.tcgetattr(fd, &state))) {
+            .SUCCESS => return state,
+            .INTR => continue,
+            else => |err| {
+                std.c._errno().* = @intCast(@backingInt(err));
+                return error.TerminalGetFailed;
+            },
+        }
+    }
+}
+
+pub fn terminalSet(fd: c_int, action: std.posix.TCSA, state: std.posix.termios) !void {
+    if (@import("builtin").target.os.tag != .linux) return std.posix.tcsetattr(fd, action, state);
+    while (true) {
+        switch (std.os.linux.errno(std.os.linux.tcsetattr(fd, action, &state))) {
+            .SUCCESS => return,
+            .INTR => continue,
+            else => |err| {
+                std.c._errno().* = @intCast(@backingInt(err));
+                return error.TerminalSetFailed;
+            },
+        }
+    }
+}
 
 pub const version = "1.0.0";
 pub const config_path = "/etc/elev/conf";
@@ -89,14 +111,14 @@ pub fn resolveCommandPath(allocator: std.mem.Allocator, name: []const u8) std.me
         var cwd_buf: [max_path]u8 = undefined;
         const cwd_raw = std.c.getcwd(&cwd_buf, cwd_buf.len) orelse return allocator.dupe(u8, name);
         const cwd = std.mem.span(@as([*:0]u8, @ptrCast(cwd_raw)));
-        const joined = std.fmt.bufPrint(&buf, "{s}/{s}", .{ cwd, name }) catch
+        const joined = std.mem.print(&buf, "{s}/{s}", .{ cwd, name }) catch
             return allocator.dupe(u8, name);
         return canonicalizeAbsolute(allocator, joined);
     }
     var directories = std.mem.tokenizeScalar(u8, safe_path, ':');
     while (directories.next()) |directory| {
         if (directory.len == 0 or directory[0] != '/') continue;
-        const candidate = std.fmt.bufPrintZ(&buf, "{s}/{s}", .{ directory, name }) catch continue;
+        const candidate = std.mem.printSentinel(&buf, "{s}/{s}", .{ directory, name }, 0) catch continue;
         if (!isExecutableFileZ(candidate.ptr)) continue;
         return canonicalizeAbsolute(allocator, candidate);
     }
@@ -125,7 +147,7 @@ pub const Rule = struct {
     /// Only ever used to widen a denial, never a permission.
     cmd_id: ?FileId = null,
     deny_cmd_id: ?FileId = null,
-    args: [max_argc]?[]u8 = [_]?[]u8{null} ** max_argc,
+    args: [max_argc]?[]u8 = @splat(null),
     argc: usize = 0,
     trailing: bool = false,
     digest: ?[32]u8 = null,
@@ -135,9 +157,9 @@ pub const Rule = struct {
     nopass: bool = false,
     nolog: bool = false,
     persist: c_long = 0,
-    keepenv: [max_env_keep]?[]u8 = [_]?[]u8{null} ** max_env_keep,
+    keepenv: [max_env_keep]?[]u8 = @splat(null),
     keepenv_count: usize = 0,
-    setenv: [max_setenv]?Setenv = [_]?Setenv{null} ** max_setenv,
+    setenv: [max_setenv]?Setenv = @splat(null),
     setenv_count: usize = 0,
 
     pub fn deinit(self: *Rule, allocator: std.mem.Allocator) void {
@@ -312,7 +334,7 @@ pub const signals = struct {
     var forward_pid = std.atomic.Value(i32).init(0);
 
     fn recordSignal(signo: Sig) callconv(.c) void {
-        pending.store(@intFromEnum(signo), .monotonic);
+        pending.store(@backingInt(signo), .monotonic);
         const pid = forward_pid.load(.monotonic);
         if (pid > 0) _ = std.c.kill(pid, signo);
     }
@@ -346,7 +368,7 @@ pub const signals = struct {
         const value = pending.swap(0, .monotonic);
         if (value == 0) return null;
         // Only ever stored from a delivered signal, so the tag is valid.
-        return @enumFromInt(value);
+        return @fromBackingInt(@intCast(value));
     }
 
     pub fn isStop(signo: Sig) bool {
@@ -446,12 +468,12 @@ pub const Context = struct {
             allocator.free(result.groups);
         }
 
-        const target_z = try allocator.dupeZ(u8, target_user);
+        const target_z = try allocator.dupeSentinel(u8, target_user, 0);
         defer allocator.free(target_z);
         const target = lookupUserZ(target_z) orelse return error.UnknownTargetUser;
         result.target_uid = target.*.pw_uid;
         result.target_gid = target.*.pw_gid;
-        result.target_name = try allocator.dupeZ(u8, std.mem.span(target.*.pw_name));
+        result.target_name = try allocator.dupeSentinel(u8, std.mem.span(target.*.pw_name), 0);
         errdefer allocator.free(result.target_name);
         result.target_home = try allocator.dupe(u8, if (target.*.pw_dir) |p| std.mem.span(p) else "/");
         errdefer allocator.free(result.target_home);

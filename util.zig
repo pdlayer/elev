@@ -73,10 +73,10 @@ test "automatic and PAM values stay narrow while policy values are neutral" {
     try std.testing.expect(!isSafeInheritedValue("../../tmp/evil"));
     try std.testing.expect(!isSafeInheritedValue("%s%s"));
     try std.testing.expect(!isSafeInheritedValue("a\nb"));
-    try std.testing.expect(!isSafeInheritedValue("x" ** (max_keepenv_value_len + 1)));
+    try std.testing.expect(!isSafeInheritedValue(&@as([max_keepenv_value_len + 1]u8, @splat('x'))));
 
     try std.testing.expect(isRepresentablePolicyValue("/caller/bin:/usr/bin"));
     try std.testing.expect(isRepresentablePolicyValue("line\nbreak\t%value"));
     try std.testing.expect(!isRepresentablePolicyValue("a\x00b"));
-    try std.testing.expect(!isRepresentablePolicyValue("x" ** (max_setenv_value_len + 1)));
+    try std.testing.expect(!isRepresentablePolicyValue(&@as([max_setenv_value_len + 1]u8, @splat('x'))));
 }

@@ -3,16 +3,7 @@ const common = @import("common.zig");
 const util = @import("util.zig");
 const pattern = @import("pattern.zig");
 
-const c = @cImport({
-    @cDefine("_FORTIFY_SOURCE", "0");
-    @cInclude("errno.h");
-    @cInclude("limits.h");
-    @cInclude("pwd.h");
-    @cInclude("stdlib.h");
-    @cInclude("string.h");
-    @cInclude("sys/stat.h");
-    @cInclude("unistd.h");
-});
+const c = @import("elev_c");
 
 pub const ParseError = error{
     EmptyRule,
@@ -124,7 +115,7 @@ pub fn parseUmask(value: []const u8) ParseError!u16 {
 
 fn canonicalizeUser(allocator: std.mem.Allocator, token: []const u8, diag: ?*Diagnostic) ParseError![]u8 {
     if (std.mem.eql(u8, token, "*")) return allocator.dupe(u8, token);
-    const token_z = try allocator.dupeZ(u8, token);
+    const token_z = try allocator.dupeSentinel(u8, token, 0);
     defer allocator.free(token_z);
     const user = common.lookupUserZ(token_z) orelse return fail(diag, error.UnknownUser, token);
     return allocator.dupe(u8, std.mem.span(user.*.pw_name));
@@ -154,9 +145,9 @@ fn parseRuleLineDiagnostic(allocator: std.mem.Allocator, line: []const u8, diag:
     var safeowner = false;
     var use_pty = false;
     var umask_value: ?u16 = null;
-    var keepenv: [common.max_env_keep]?[]u8 = [_]?[]u8{null} ** common.max_env_keep;
+    var keepenv: [common.max_env_keep]?[]u8 = @splat(null);
     var keepenv_count: usize = 0;
-    var setenv: [common.max_setenv]?common.Setenv = [_]?common.Setenv{null} ** common.max_setenv;
+    var setenv: [common.max_setenv]?common.Setenv = @splat(null);
     var setenv_count: usize = 0;
     var has_setenv = false;
     var environment_owned_by_rule = false;
@@ -376,7 +367,7 @@ fn validateOpenedIdentity(fd: c_int, path: []const u8, path_z: [*:0]const u8, fi
 }
 
 fn openSecureComponent(allocator: std.mem.Allocator, dirfd: c_int, name: []const u8, path: []const u8, final: bool) ConfigError!c_int {
-    const path_z = allocator.dupeZ(u8, path) catch return error.OutOfMemory;
+    const path_z = allocator.dupeSentinel(u8, path, 0) catch return error.OutOfMemory;
     defer allocator.free(path_z);
     var flags: std.posix.O = .{ .CLOEXEC = true, .NOFOLLOW = true };
     if (!final) flags.DIRECTORY = true;
@@ -482,7 +473,7 @@ pub fn parseConfig(allocator: std.mem.Allocator, path: []const u8) ConfigError!R
 /// For --check, where the file is read with the caller's own privileges and the
 /// ownership rules that apply to the installed policy are not the question.
 pub fn parseUnprivileged(allocator: std.mem.Allocator, path: []const u8) ConfigError!RuleList {
-    const path_z = allocator.dupeZ(u8, path) catch return error.OutOfMemory;
+    const path_z = allocator.dupeSentinel(u8, path, 0) catch return error.OutOfMemory;
     defer allocator.free(path_z);
     const fd = std.posix.openat(std.posix.AT.FDCWD, path_z, .{ .CLOEXEC = true }, 0) catch
         return fatal("open: {s}: {s}", .{ path, errnoText() });
@@ -552,7 +543,7 @@ pub fn findMatchingRule(rules: *const RuleList, context: common.Context) ?*const
     return match;
 }
 
-pub fn matchRule(rule: *const common.Rule, context: *const common.Context) bool {
+pub fn matchSubject(rule: *const common.Rule, context: *const common.Context) bool {
     var user_match = !rule.is_group and (std.mem.eql(u8, rule.who, "*") or std.mem.eql(u8, rule.who, context.user));
     if (rule.is_group) {
         for (context.group_names) |group| {
@@ -564,7 +555,11 @@ pub fn matchRule(rule: *const common.Rule, context: *const common.Context) bool 
             }
         }
     }
-    if (!user_match) return false;
+    return user_match;
+}
+
+pub fn matchRule(rule: *const common.Rule, context: *const common.Context) bool {
+    if (!matchSubject(rule, context)) return false;
     if (!std.mem.eql(u8, rule.as_user, "*") and !std.mem.eql(u8, rule.as_user, context.target_name)) return false;
     if (context.command.len == 0) return false;
     const invoked = context.command[0];
@@ -749,7 +744,7 @@ test "denycmd requires an absolute path to be able to match" {
 
 test "environment names stay bounded while all setenv actions are accepted" {
     const allocator = std.testing.allocator;
-    const long = "LC_" ++ ("X" ** (util.max_env_name_len + 1));
+    const long = "LC_" ++ @as([util.max_env_name_len + 1]u8, @splat('X'));
     try std.testing.expectError(error.EnvNameTooLong, parseRuleLine(allocator, "permit keepenv {" ++ long ++ "} root as root"));
     try std.testing.expectError(error.EnvNameTooLong, parseRuleLine(allocator, "permit setenv {" ++ long ++ "=x} root as root"));
     var broad = (try parseRuleLine(allocator, "permit setenv {PATH HOME=$OTHER -DYLD_INSERT_LIBRARIES PYTHONPATH=/tmp/python} root as root")).?;

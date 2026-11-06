@@ -97,8 +97,9 @@ before reaching for it.
 \fBsafeowner\fR is the cheap version of \fBdigest\fR: it does not pin the
 contents, so it does not detect a legitimate root-owned update, but it does
 refuse a command that its own group or anyone else could rewrite, and it needs no
-maintenance after package upgrades. Use it on anything under
-\fI/usr/local\fR or an operator-managed directory.
+maintenance after package upgrades. Every path component must be a trusted,
+root-owned directory, with no symbolic links. Scripts and platforms without
+descriptor execution are rejected.
 .IP \(bu 3
 Without \fBumask=\fR, the command mask is exactly \fB022\fR, independent of
 the caller. An explicit value is also used exactly.
@@ -107,7 +108,9 @@ Add \fBpty\fR to rules that run interactive programs on a shared terminal. It
 closes the terminal-hijacking surface, at the cost of an extra layer between the
 command and the caller's terminal: elev relays bytes and window size changes, and
 the caller's terminal is in raw mode while the command runs. It is skipped when
-the caller has no terminal of their own, since there is then nothing to isolate.
+there is no terminal; the child is detached from any controlling terminal.
+When any standard stream is redirected while a terminal is present, elev refuses
+the command.
 .IP \(bu 3
 A \fBdigest\fR rule verifies the bytes of an opened executable and on Linux
 executes that same descriptor, avoiding a hash-then-reopen race.  The file must

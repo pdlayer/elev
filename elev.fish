@@ -1,5 +1,6 @@
 # Fish completions for elev
 
+complete -c elev -s l -l list -d 'List applicable policy rules'
 complete -c elev -s h -l help -d 'Show help and exit'
 complete -c elev -s v -l version -d 'Show version information and exit'
 complete -c elev -s u -l user -r -a '(__fish_complete_users)' -d 'Run the command as the specified user'
