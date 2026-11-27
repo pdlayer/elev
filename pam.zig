@@ -21,16 +21,14 @@ fn openPromptFd(io: std.Io) c_int {
     return c.STDIN_FILENO;
 }
 
+/// The controlling terminal, as a path for PAM. When elev has none, nothing is
+/// reported: stdin may be a terminal belonging to another session, and letting
+/// the caller choose the value would let them forge the PAM and audit identity.
 fn controllingTtyPath(io: std.Io, buf: [*c]u8, len: usize) bool {
-    var tty: ?[*:0]u8 = null;
-    const fd = std.posix.openat(std.posix.AT.FDCWD, "/dev/tty", .{ .CLOEXEC = true }, 0) catch -1;
-    if (fd != -1) {
-        tty = c.ttyname(fd);
-        _ = c.close(fd);
-    } else if (std.Io.File.stdin().isTty(io) catch false) {
-        tty = c.ttyname(c.STDIN_FILENO);
-    }
-    const value = tty orelse return false;
+    _ = io;
+    const fd = std.posix.openat(std.posix.AT.FDCWD, "/dev/tty", .{ .CLOEXEC = true }, 0) catch return false;
+    defer _ = c.close(fd);
+    const value = c.ttyname(fd) orelse return false;
     const name = std.mem.span(value);
     if (name.len >= len) return false;
     @memcpy(buf[0..name.len], name);
@@ -168,21 +166,52 @@ fn userHash(user: []const u8, out: *[17]u8) [:0]const u8 {
 
 const max_name: usize = 256;
 
+/// On Linux the session leader's start time distinguishes a live session from a
+/// later one that happens to reuse the same PID as its session id. Elsewhere the
+/// field is simply zero.
+fn sessionStartTime(sid: c.pid_t) u64 {
+    if (@import("builtin").target.os.tag != .linux) return 0;
+    var path_buf: [64]u8 = undefined;
+    const path = std.mem.printSentinel(&path_buf, "/proc/{d}/stat", .{sid}, 0) catch return 0;
+    const fd = std.posix.openat(std.posix.AT.FDCWD, path, .{ .CLOEXEC = true }, 0) catch return 0;
+    defer _ = c.close(fd);
+    var buf: [512]u8 = undefined;
+    const count = c.read(fd, &buf, buf.len);
+    if (count <= 0) return 0;
+    const text = buf[0..@intCast(count)];
+    // The command name is parenthesized and may itself contain spaces or
+    // parentheses, so field counting starts after the last ')'.
+    const close = std.mem.lastIndexOfScalar(u8, text, ')') orelse return 0;
+    var it = std.mem.tokenizeAny(u8, text[close + 1 ..], " \t\n");
+    var column: usize = 3;
+    while (it.next()) |value| {
+        if (column == 22) return std.fmt.parseInt(u64, value, 10) catch 0;
+        column += 1;
+    }
+    return 0;
+}
+
 /// Cache entries require an actual controlling terminal and are scoped to its
-/// session; stdin alone can refer to another terminal.
+/// session and device, so stdin alone (which may name another session's
+/// terminal) can never select or create one. The session start time keeps a
+/// recycled session id from matching an old entry.
 fn persistName(io: std.Io, user: [*:0]const u8, scope: ?[*:0]const u8, out: *[max_name]u8) ?[:0]const u8 {
     _ = io;
     const fd = std.posix.openat(std.posix.AT.FDCWD, "/dev/tty", .{ .CLOEXEC = true }, 0) catch return null;
     defer _ = c.close(fd);
     const session = c.tcgetsid(fd);
     if (session <= 0 or session != c.getsid(0)) return null;
+    var st: c.struct_stat = undefined;
+    if (c.fstat(fd, &st) != 0 or !isMode(st, c.S_IFCHR)) return null;
+    const started = sessionStartTime(session);
     var user_hash_buf: [17]u8 = undefined;
     const user_hash = userHash(std.mem.span(user), &user_hash_buf);
+    const device = deviceKey(st.st_rdev);
     const scoped: ?[]const u8 = if (scope) |s| if (s[0] != 0) std.mem.span(s) else null else null;
     return if (scoped) |s|
-        std.mem.printSentinel(out, "{s}_session-{d}_{s}", .{ user_hash, session, s }, 0) catch null
+        std.mem.printSentinel(out, "{s}_session-{d}-{x}_dev-{x}_{s}", .{ user_hash, session, started, device, s }, 0) catch null
     else
-        std.mem.printSentinel(out, "{s}_session-{d}", .{ user_hash, session }, 0) catch null;
+        std.mem.printSentinel(out, "{s}_session-{d}-{x}_dev-{x}", .{ user_hash, session, started, device }, 0) catch null;
 }
 
 fn validPersistFile(st: *const c.struct_stat) bool {
@@ -225,18 +254,14 @@ const RuntimeDir = struct {
     }
 };
 
+/// The device number of the controlling terminal. stdin is deliberately not a
+/// fallback: it can name a terminal from another session, which would both key
+/// the authentication lock to a caller-chosen device and make the cache scope
+/// forgeable.
 fn controllingTtyDevice(io: std.Io) ?c.dev_t {
-    var close_fd = false;
-    var fd = std.posix.openat(std.posix.AT.FDCWD, "/dev/tty", .{ .CLOEXEC = true }, 0) catch -1;
-    if (fd != -1) {
-        close_fd = true;
-    } else {
-        if (!(std.Io.File.stdin().isTty(io) catch false)) return null;
-        fd = c.STDIN_FILENO;
-    }
-    defer {
-        if (close_fd) _ = c.close(fd);
-    }
+    _ = io;
+    const fd = std.posix.openat(std.posix.AT.FDCWD, "/dev/tty", .{ .CLOEXEC = true }, 0) catch return null;
+    defer _ = c.close(fd);
     var st: c.struct_stat = undefined;
     if (c.fstat(fd, &st) != 0 or !isMode(st, c.S_IFCHR)) return null;
     return st.st_rdev;

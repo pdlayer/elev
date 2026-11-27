@@ -1,6 +1,6 @@
-.TH ELEV 1 "2026-08-15" "1.0.0" "elev Manual"
+.TH ELEV 1 "2026-11-27" "1.0.0" "elev Manual"
 .SH NAME
-elev \- execute a command as another user
+elev \- run a command as another user
 .SH SYNOPSIS
 .B elev
 [\fB\-h\fR] [\fB\-v\fR] [\fB\-k\fR] [\fB\-K\fR] [\fB\-n\fR] [\fB\-u\fR \fIuser\fR] \fIcommand\fR [\fIargument\fR ...]
@@ -9,193 +9,253 @@ elev \- execute a command as another user
 [\fB\-n\fR] [\fB\-u\fR \fIuser\fR] {\fB\-s\fR | \fB\-i\fR}
 .br
 .B elev
-\fB\-C\fR[\fIfile\fR] [\fB\-u\fR \fIuser\fR] [\fIcommand\fR [\fIargument\fR ...]]
+[\fB\-l\fR] [\fB\-u\fR \fIuser\fR]
 .br
 .B elev
-\fB\-l\fR [\fB\-u\fR \fIuser\fR]
+\fB\-C\fR[\fIfile\fR] [\fB\-u\fR \fIuser\fR] [\fIcommand\fR [\fIargument\fR ...]]
 .SH DESCRIPTION
 .B elev
-allows a permitted user to execute a
-.I command
-as another user, as specified by the configuration file
+runs a command as another user, usually
+.BR root .
+Whether an invocation is allowed, as whom it may run, and whether a password is
+required are decided by the policy in
 .IR /etc/elev/conf .
-By default, the command is executed as the superuser (root).
-Administrator-authored policy may explicitly preserve or set any valid bounded
-environment variable name. These choices are authoritative even when they expose
-loader, interpreter, or path-search behavior; a setuid dynamic loader may still
-strip some incoming variables before elev starts.
+An administrator writes that policy; see
+.BR elev (5).
 .PP
-The execution environment is cleared by default. \fBTERM\fR is preserved
-automatically only when its value passes the narrow printable ASCII filter that
-rejects \fB/\fR, \fB%\fR, and control bytes. PAM environment import remains
-limited to TERM and locale names and uses the same filter. Values copied by
-explicit \fBkeepenv\fR and \fBsetenv\fR have only bounded representation checks;
-literal \fBsetenv\fR values are not passed through that value filter.
-The \fBPATH\fR variable is reset to this fixed default value:
-.IP
-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+When the policy requires authentication,
+.B elev
+asks for the invoking user's password through PAM. A successful authentication
+can be reused for a short time if the matching rule enables
+.BR persist .
+The prompt is read from the controlling terminal.
 .PP
-The file-creation mask of the command is \fB022\fR unless a matching rule
-specifies the exact replacement with \fBumask=\fR.
+A command may be given as an absolute path, as a path relative to the current
+directory, or as a bare name. A bare name is looked up in the standard system
+path
+.RB ( /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin ),
+not in the caller's
+.BR PATH .
+The command is started with a clean environment and a fixed
+.BR PATH ,
+so the invoking user's environment does not leak into the privileged process.
+See
+.B ENVIRONMENT
+below.
 .PP
-Users may be required to authenticate themselves via PAM before the command is
-executed, depending on the policy. Authentication can be cached using the
-\fBpersist\fR option (see \fBelev\fR(5)).
-Persistence is only reused for invocations attached to a real TTY; non-TTY
-invocations always require fresh authentication.
-Cached authentication is scoped to the invoking and target user, so a single
-authentication covers every command the user is authorized for under that
-target.
-.PP
-Commands may be invoked either as paths or as bare command names.
-When resolution succeeds, a bare name is found through \fBelev\fR's fixed
-\fBPATH\fR and a path is folded textually before the policy decision; that result
-is matched, logged, and passed to execution. If resolution fails (including an
-unresolvable bare name, a failed current-directory lookup, or an overlong joined
-path), the original spelling is retained. A retained bare name is later passed to
-\fBexecvp\fR(3), after \fBPATH\fR has been reset to the same fixed value.
-.PP
-Successful and refused invocations are recorded through \fBsyslog\fR(3) in the
-\fBauthpriv\fR facility, including the terminal, the full argument vector, and the
-line of the policy rule that decided the outcome.
-.PP
-\fBelev\fR is designed to stay portable across Linux, FreeBSD, NetBSD, and
-OpenBSD. macOS can also work, but may require a locally tailored PAM policy.
-.PP
-The parent process keeps the PAM session open while the target command runs and
-closes it after the command exits.
-
+Every successful start, refusal, authentication failure, and execution failure
+is written to the system log in the
+.B authpriv
+facility. Log records include the invoking user, the target user, the terminal
+(if there is one), the full command line, and the policy rule that decided the
+outcome. See
+.BR elev (7)
+for what is and is not recorded.
 .SH OPTIONS
 .TP
-.BR \-C ", " \-\-check [=\fIfile\fR]
-Check policy and exit without running anything. Without \fIfile\fR the installed
-\fI/etc/elev/conf\fR is used and its ownership and permissions are checked as
-well; any other path is only parsed. The setuid privilege is dropped permanently
-before the file is opened, so nothing is read that the caller could not read
-themselves. When a command, \fB\-s\fR, or \fB\-i\fR is also given, the policy
-decision for the invoking user is printed as \fBdeny\fR, \fBpermit\fR, or
-\fBpermit nopass\fR, together with the line of the matching rule. No
-authentication is performed and no audit record is written.
+.BR \-C [\fIfile\fR], " " \-\-check [=\fIfile\fR]
+Check policy and exit without running anything. Without
+.I file
+the installed
+.I /etc/elev/conf
+is checked, including its ownership and permissions. Any other path is only
+parsed. When a command,
+.BR \-s ,
+or
+.B \-i
+is also given, the policy decision for the invoking user is printed as
+.BR deny ,
+.BR permit ,
+or
+.BR "permit nopass" ,
+together with the line number of the matching rule.
+.B \-C
+performs no authentication, writes no audit record, and never keeps any special
+privilege while reading the file.
 .TP
-.BR \-l ", " \-\-list
-Print rules whose subject matches the invoking user, in configuration order.
-Each line contains the rule number, permit or deny, target, authentication
-mode for permits, command and argument matchers. A bare \fBcmd=*\fR
-means any command. A \fBdenycmd=\fR field excludes the named command.
-Strings are quoted; control bytes, non-ASCII bytes, quotes and backslashes are
-encoded as \fB\\xHH\fR. With \fB-u\fR only rules for that target or \fB*\fR
-are shown. Without it all targets are shown. The list contains applicable
-rules, not final decisions: the last matching rule wins. Environment values
-and other rule options are omitted. No authentication or command execution
-occurs. An empty result produces no output and exits successfully.
-.TP
-.BR \-h ", " \-\-help
-Display command-line help with examples and exit.
-.TP
-.BR \-i ", " \-\-login
-Run the target user's shell as a login shell: its name is passed with a leading
-dash and it starts in the target user's home directory. No command may be given.
-.TP
-.BR \-k ", " \-\-reset\-timestamp
-Invalidate the user's cached credentials (reset the persistence timestamp).
-If no command is specified, \fBelev\fR will exit after resetting the timestamp.
-.TP
-.BR \-K ", " \-\-reset\-all\-timestamps
-Invalidate all cached credentials for the invoking user across every TTY scope.
-If no command is specified, \fBelev\fR will exit after resetting them.
-.TP
-.BR \-n ", " \-\-non\-interactive
-Never ask the caller anything. If the matched rule needs a password and no valid
-cached authentication applies, \fBelev\fR reports that a password is required and
-exits with status 1 instead of prompting. It also refuses to wait for a
-conversation that another invocation is holding on the same terminal.
-.TP
-.BR \-s ", " \-\-shell
-Run the target user's shell, as recorded in the passwd database. That shell path
-is what the policy matches, what is logged, and what is executed, so a \fBcmd\fR
-rule has to name it. No command may be given.
-.TP
-.BR \-u ", " \-\-user " \fIuser\fR"
-Execute the command as the specified \fIuser\fR instead of \fBroot\fR.
-The \fIuser\fR can be a login name, a numeric user ID, or a numeric user ID
-written with a leading \fB#\fR, as in \fB\-u\ #0\fR. Only a plain sequence of
-digits is read as an ID.
-.TP
-.BR \-v ", " \-\-version
-Print version information and exit.
+.BR \-l , " " \-\-list
+List the policy rules that apply to the invoking user, in configuration order.
+Each line shows the rule number, permit or deny, target, authentication mode for
+permit rules, and the command and argument matchers. A bare
+.B cmd=*
+means any command; a
+.B denycmd=
+field excludes the named command. With
+.B \-u
+only rules for that target (or for any target) are shown.
 .PP
-A \fB\-\-\fR argument ends \fBelev\fR's own options, so a command whose name or
-first argument begins with a dash can be run as \fBelev \-\- \fIcommand\fR.
+The list shows rules, not final decisions: the last matching rule wins.
+Environment settings and the other rule options are not shown. An empty result
+prints nothing and exits successfully.
+.TP
+.BR \-h , " " \-\-help
+Show command-line help and exit.
+.TP
+.BR \-i , " " \-\-login
+Run the target user's shell as a login shell: it is started with a leading dash
+in its name and in the target user's home directory. No command may be given.
+.TP
+.BR \-k , " " \-\-reset\-timestamp
+Forget the invoking user's cached authentication for the current terminal. If no
+command is given,
+.B elev
+exits after resetting it.
+.TP
+.BR \-K , " " \-\-reset\-all\-timestamps
+Forget all cached authentications for the invoking user, on every terminal. If no
+command is given,
+.B elev
+exits after resetting them.
+.TP
+.BR \-n , " " \-\-non\-interactive
+Never ask the user anything. If the matched rule needs a password and no valid
+cached authentication applies,
+.B elev
+reports that a password is required and exits with status 1 instead of prompting.
+It also refuses to wait for an authentication already in progress on the same
+terminal.
+.TP
+.BR \-s , " " \-\-shell
+Run the target user's shell as recorded in the user database. The policy matches,
+logs, and executes that shell path, so a
+.B cmd
+rule must name it. No command may be given.
+.TP
+.BR \-u " \fIuser\fR", " " \-\-user " \fIuser\fR"
+Run the command as
+.I user
+instead of root. The user may be a login name, a numeric user ID, or a numeric
+user ID written with a leading
+.BR # ,
+as in
+.BR "\-u #0" .
+Only a plain sequence of digits is read as an ID; names such as
+.B 0x0
+or
+.B #root
+are rejected.
+.TP
+.BR \-v , " " \-\-version
+Show version information and exit.
+.PP
+A
+.B \-\-
+argument ends
+.BR elev 's
+own options, so a command whose name or first argument begins with a dash can be
+run as
+.BI "elev \-\- " command\fR.
 Options after the command name belong to the command.
-
+.SH ENVIRONMENT
+The command does not inherit the invoking user's environment. It receives a
+clean environment with a fixed
+.BR PATH ,
+the target user's
+.BR HOME ,
+.BR LOGNAME ,
+.BR USER ,
+and
+.BR SHELL ,
+and a small set of locale variables when they are safe to copy.
+.B TERM
+is copied when its value contains only ordinary printable characters.
+.PP
+A rule may explicitly copy or set variables with
+.B keepenv
+and
+.BR setenv ;
+those settings are administrator policy and may deliberately expose variables
+that affect loaders, interpreters, or path lookup. See
+.BR elev (5).
+The file-creation mask is
+.B 022
+unless a matching rule sets
+.BR umask= .
 .SH EXIT STATUS
-Upon successful execution, the exit status of \fBelev\fR will be the exit
-status of the executed command.
+When the command runs, the exit status of
+.B elev
+is the exit status of the command.
 .PP
-If \fBelev\fR fails to execute the command due to an internal error, a
-configuration mismatch, or an authentication failure, it exits with a
-value of 1. A command that could not be executed at all yields 127 when it was
-not found and 126 when it was found but could not be run, including a refused
-\fBdigest\fR or \fBsafeowner\fR check.
+If
+.B elev
+cannot run the command because of a policy refusal, an authentication failure,
+or an internal error, it exits with status 1. A command that cannot be started at
+all yields 127 when it was not found and 126 when it was found but could not be
+run, including a refused
+.B digest
+or
+.B safeowner
+check.
 .PP
-With \fB\-C\fR, a status of 0 means the file parsed and, when a decision was
-requested, that the invocation would be permitted. A status of 1 means the file
-was rejected or could not be read, or that the invocation would be refused.
-
+With
+.BR \-C ,
+status 0 means the file parsed and, when a decision was requested, that the
+invocation would be permitted. Status 1 means the file was rejected or could not
+be read, or that the invocation would be refused.
 .SH EXAMPLES
-To run an interactive shell as root:
-.IP
+Run an interactive shell as root:
+.PP
+.RS 4
 $ elev /bin/sh
+.RE
 .PP
-To run a command resolved through the fixed \fBPATH\fR:
-.IP
+Run a command found through the system path:
+.PP
+.RS 4
 $ elev id
+.RE
 .PP
-To list the contents of a directory as the \fBwww-data\fR user:
-.IP
-$ elev -u www-data /usr/bin/ls /var/www
+List a directory as the
+.B www-data
+user:
 .PP
-To update the system (requires appropriate rules in \fBelev.conf\fR):
-.IP
+.RS 4
+$ elev \-u www-data /usr/bin/ls /var/www
+.RE
+.PP
+Update the system, assuming the policy allows it:
+.PP
+.RS 4
 $ elev /usr/bin/apt update
+.RE
 .PP
-To run a command from a script without ever blocking on a prompt:
-.IP
-$ elev -n /usr/bin/systemctl reload nginx
+Run a command from a script without ever blocking on a prompt:
 .PP
-To get a root login shell in root's home directory:
-.IP
-$ elev -i
+.RS 4
+$ elev \-n /usr/bin/systemctl reload nginx
+.RE
 .PP
-To check a draft policy file before installing it:
-.IP
-$ elev --check=./conf.new
+Get a root login shell in root's home directory:
 .PP
-To ask whether the installed policy would permit a command:
-.IP
-$ elev --check /usr/bin/systemctl restart nginx
-
+.RS 4
+$ elev \-i
+.RE
+.PP
+Check a draft policy file before installing it:
+.PP
+.RS 4
+$ elev \-\-check=./conf.new
+.RE
+.PP
+Ask whether the installed policy would permit a command:
+.PP
+.RS 4
+$ elev \-\-check /usr/bin/systemctl restart nginx
+.RE
 .SH FILES
 .TP
 .I /etc/elev/conf
 Policy configuration file.
 .TP
 .I /etc/pam.d/elev
-PAM configuration file. A default profile is installed by the
-.B make install
- target, but systems without a
-.B system-auth
-stack, BSD-style PAM stacks, or macOS-specific PAM policy may need local
-adjustments.
+PAM configuration file.
 .TP
 .I /var/run/elev/
-Directory used for authentication persistence timestamps.
-
+Directory holding cached authentication timestamps.
 .SH SEE ALSO
 .BR elev (5),
 .BR elev (7),
 .BR pam (8)
-
 .SH AUTHORS
 .B elev
 was written by pdlayer.

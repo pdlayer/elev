@@ -264,6 +264,7 @@ fn parseRuleLineDiagnostic(allocator: std.mem.Allocator, line: []const u8, diag:
 
     while (tokens.next() catch return fail(diag, error.UnterminatedToken, null)) |token| {
         if (std.mem.eql(u8, token, "cmd")) {
+            if (rule.deny_cmd != null) return fail(diag, error.UnexpectedToken, token);
             const cmd = (tokens.next() catch return fail(diag, error.MissingCommand, null)) orelse
                 return fail(diag, error.MissingCommand, null);
             if (cmd.len == 0 or cmd[0] != '/') return fail(diag, error.AbsolutePathRequired, cmd);

@@ -1,7 +1,7 @@
 .{
     .name = .elev,
-    .version = "0.16.0",
-    .minimum_zig_version = "0.17.0",
+    .version = "1.0.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .translate_c = .{
             .url = "git+https://codeberg.org/ziglang/translate-c?ref=2.0.1#4f5ad374e50d1a98d3da79fa5d3bda9949103bf7",

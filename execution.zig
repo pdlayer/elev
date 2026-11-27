@@ -337,7 +337,16 @@ fn secureEnv(rule: *const common.Rule, context: *const common.Context, env: *con
 
 fn writeExecStatus(fd: c_int, status: u8) void {
     const bytes = @as([*]const u8, @ptrCast(&status))[0..1];
-    _ = if (c.write(fd, bytes.ptr, bytes.len) < 0) {};
+    var written: usize = 0;
+    while (written < bytes.len) {
+        const count = c.write(fd, bytes.ptr + written, bytes.len - written);
+        if (count < 0) {
+            if (errnoPtr().* == c.EINTR) continue;
+            return;
+        }
+        if (count == 0) return;
+        written += @intCast(count);
+    }
 }
 
 const ExecStatus = union(enum) {
@@ -346,16 +355,25 @@ const ExecStatus = union(enum) {
     protocol_failure,
 };
 
+/// The child writes a zero byte once it has finished all preparation and is
+/// about to call exec. If the pipe then closes with no byte at all, the child
+/// died before it ever tried to run the command: that is a protocol failure, not
+/// a successful start. A non-zero byte is an exec or setup failure status.
 fn readExecStatus(fd: c_int) ExecStatus {
     var value: u8 = undefined;
     const bytes: [*]u8 = @ptrCast(&value);
     var received: usize = 0;
-    while (received < @sizeOf(u8)) {
-        const count = std.posix.read(fd, bytes[received..@sizeOf(u8)]) catch return .protocol_failure;
-        if (count == 0) return if (received == 0) .succeeded else .protocol_failure;
-        received += count;
+    var failure: ?u8 = null;
+    while (true) {
+        const count = std.posix.read(fd, bytes[0..1]) catch return .protocol_failure;
+        if (count == 0) break;
+        if (received == 0 and value != 0) return .{ .failed = value };
+        if (received != 0 and value != 0) failure = value;
+        received += 1;
     }
-    return .{ .failed = value };
+    if (received == 0) return .protocol_failure;
+    if (failure) |status| return .{ .failed = status };
+    return .succeeded;
 }
 
 fn childDie(message: [*:0]const u8, err: c_int) noreturn {
@@ -673,6 +691,10 @@ fn runChild(context: *const common.Context, rule: *const common.Rule, env: *cons
         if (c.chdir(directory) != 0) childFail(fds, errnoPtr().*, "chdir");
     }
     closeInheritedFds(fds[1], exec_fd);
+    // Tell the parent that setup is complete and exec is being attempted. The
+    // write end is close-on-exec, so a successful exec closes it without another
+    // byte; the parent treats an empty pipe as a pre-exec failure instead.
+    writeExecStatus(fds[1], 0);
     if (exec_fd >= 0) {
         if (builtin.target.os.tag == .linux) {
             const linux_argv: [*:null]const ?[*:0]const u8 = @ptrCast(argv);
@@ -926,9 +948,12 @@ test "digest verification hashes an opened descriptor and rejects scripts" {
     try std.testing.expectError(error.DigestMismatch, verifyDigestFd(fd, wrong, relaxed));
 
     // A file the caller can rewrite in place is never trusted, whatever it hashes
-    // to: the bytes could change between the digest and the exec.
-    try std.testing.expectError(error.NotOwnedByRoot, verifyDigestFd(fd, expected, .{}));
-    try std.testing.expectError(error.NotOwnedByRoot, openDigestCommand(path_z.ptr, expected));
+    // to: the bytes could change between the digest and the exec. A root-run test
+    // owns its own temporary file, so this case only exists for other users.
+    if (c.geteuid() != 0) {
+        try std.testing.expectError(error.NotOwnedByRoot, verifyDigestFd(fd, expected, .{}));
+        try std.testing.expectError(error.NotOwnedByRoot, openDigestCommand(path_z.ptr, expected));
+    }
 
     if (c.ftruncate(fd, 0) != 0 or c.lseek(fd, 0, c.SEEK_SET) == -1) return error.TestUnexpectedResult;
     try writeAllFd(fd, "#!/bin/sh\nexit 0\n");
@@ -1003,9 +1028,12 @@ test "safeowner accepts a root owned command and refuses a caller owned path" {
     const fd = try std.posix.openat(std.posix.AT.FDCWD, path, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .CLOEXEC = true }, 0o700);
     _ = c.close(fd);
     // The containing directory belongs to the caller, so the command could be
-    // swapped after any check on the file itself.
-    try std.testing.expectError(error.DirectoryNotOwnedByRoot, openTrustedCommand(path.ptr));
-    try std.testing.expectError(error.DirectoryNotOwnedByRoot, openTrustedDirectory(path.ptr));
+    // swapped after any check on the file itself. When the test itself runs as
+    // root the temporary directory is root-owned, so only the path check applies.
+    if (c.geteuid() != 0) {
+        try std.testing.expectError(error.DirectoryNotOwnedByRoot, openTrustedCommand(path.ptr));
+        try std.testing.expectError(error.DirectoryNotOwnedByRoot, openTrustedDirectory(path.ptr));
+    }
     try std.testing.expectError(error.NotAbsolutePath, openTrustedDirectory("bare-name"));
 }
 
@@ -1017,16 +1045,33 @@ test "safeowner and digest are resolved from the rule" {
     if (fd >= 0) _ = c.close(fd);
 }
 
-test "exec status pipe distinguishes EOF, full status, and success" {
+test "exec status pipe distinguishes a missing marker, failure, and success" {
+    // EOF with no byte at all: the child died before it tried to exec.
     var fds = try pipeCloexec();
     _ = c.close(fds[1]);
-    try std.testing.expect(readExecStatus(fds[0]) == .succeeded);
+    try std.testing.expect(readExecStatus(fds[0]) == .protocol_failure);
     _ = c.close(fds[0]);
 
+    // A status without the marker: setup failed before the exec attempt.
     fds = try pipeCloexec();
     writeExecStatus(fds[1], 127);
     _ = c.close(fds[1]);
     try std.testing.expectEqual(@as(u8, 127), readExecStatus(fds[0]).failed);
+    _ = c.close(fds[0]);
+
+    // Marker followed by EOF: exec was reached and the close-on-exec pipe closed.
+    fds = try pipeCloexec();
+    writeExecStatus(fds[1], 0);
+    _ = c.close(fds[1]);
+    try std.testing.expect(readExecStatus(fds[0]) == .succeeded);
+    _ = c.close(fds[0]);
+
+    // Marker followed by a status: the exec itself failed.
+    fds = try pipeCloexec();
+    writeExecStatus(fds[1], 0);
+    writeExecStatus(fds[1], 126);
+    _ = c.close(fds[1]);
+    try std.testing.expectEqual(@as(u8, 126), readExecStatus(fds[0]).failed);
     _ = c.close(fds[0]);
 }
 

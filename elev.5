@@ -1,223 +1,411 @@
-.TH ELEV 5 "2026-08-15" "1.0.0" "elev Configuration Manual"
+.TH ELEV 5 "2026-11-27" "1.0.0" "elev Configuration Manual"
 .SH NAME
-/etc/elev/conf \- configuration file for elev
+/etc/elev/conf \- policy configuration for elev
 .SH DESCRIPTION
-The \fB/etc/elev/conf\fR file defines the security policies for the \fBelev\fR(1) utility. It determines which users are allowed to execute commands as other users and under what conditions.
-
-.SH CONFIGURATION FILE CHECKS
-Before parsing the policy, \fBelev\fR checks the configuration path component by component:
+The file
+.I /etc/elev/conf
+tells
+.BR elev (1)
+who may run what, as whom, and under which conditions. It consists of one rule
+per line. Empty lines and lines beginning with
+.B #
+or
+.B //
+are ignored.
+.PP
+Rules are read from top to bottom and the
+.B last matching rule wins
+\&. This lets an administrator start with a broad permission and then add narrow
+exceptions, or start with a broad denial and open specific holes.
+.PP
+A malformed line rejects the whole file. This is deliberate: a policy that
+silently ignored a mistyped rule could grant access the administrator did not
+intend. Use
+.B elev \-\-check
+after every edit, before the broken file is the one
+.B elev
+has to use.
+.SH FILE PERMISSIONS
+The policy is trusted configuration, so
+.B elev
+refuses to use it unless it is safe:
 .IP \(bu 3
-The configuration file must be a regular file owned by \fBroot\fR and not writable by group or others.
+The file and every directory on the path to it must be owned by
+.B root
+and must not be writable by group or others.
 .IP \(bu 3
-Every directory component in the path must be owned by \fBroot\fR and not writable by group or others.
+The file must be a regular file.
 .IP \(bu 3
-Symbolic links in the configuration path are rejected, as is a component whose identity changes while it is being opened.
-
+Symbolic links are not accepted on the configuration path.
+.PP
+A file that fails these checks is reported as insecure and is not parsed.
 .SH SYNTAX
-The file consists of rules, one per line. Empty lines and lines starting with \fB#\fR or \fB//\fR are ignored.
-Rules are processed from top to bottom. The \fBlast\fR matching rule determines whether the action is permitted or denied.
-Invalid configuration lines are fatal; \fBelev\fR rejects the whole file rather
-than ignoring malformed rules.
-
-The general format of a rule is:
-.IP
-[\fBpermit\fR|\fBdeny\fR] [\fIoptions\fR] \fIuser\fR \fBas\fR \fItarget\fR [\fBcmd\fR \fIcommand\fR [\fIargs\fR] [\fBdigest sha256:\fR\fIhex\fR]]
+The general form of a rule is:
 .PP
-
-.SS Rule Types
+.RS 4
+[\fBpermit\fR|\fBdeny\fR] [\fIoption\fR ...] \fIuser\fR \fBas\fR \fItarget\fR
+[\fBcmd\fR \fIcommand\fR [\fIargument\fR ...] [\fBdigest\fR \fBsha256:\fR\fIhex\fR]]
+.RE
+.PP
+Everything is separated by whitespace. Options may appear before the
+.B as
+clause, and
+.B cmd
+or
+.B denycmd
+may appear after it:
+.PP
+.RS 4
+permit nopass :wheel as root cmd /usr/bin/id
+.br
+deny alice as root cmd /usr/bin/rm
+.br
+permit bob as * safeowner persist=10m
+.RE
+.SS Rule types
 .TP
-\fBpermit\fR
-Allows the execution if all matchers in the rule are met.
+.B permit
+Allow the invocation when every matcher in the rule matches.
 .TP
-\fBdeny\fR
-Explicitly forbids the execution.
-
+.B deny
+Refuse the invocation when every matcher in the rule matches.
+.PP
+A rule with neither
+.B cmd
+nor
+.B denycmd
+matches every command; a rule with an
+.B as
+value of
+.B *
+matches every target user.
 .SS Options
-Options modify rule behavior and may be combined.
+Options change how a rule behaves. They may be combined.
 .TP
-\fBnopass\fR
-Do not prompt the user for a password. Authentication is automatically considered successful.
+.B nopass
+Do not ask for a password. The invocation is treated as authenticated. This is a
+strong trust decision: use it only for commands that are safe for the listed
+users to run without proof of identity.
 .TP
-\fBnolog\fR
-Suppress the syslog entry for successful command execution. Denials, authentication failures, TTY requirements, execution failures, and other security or failure events are still logged.
+.B nolog
+Do not log a successful start of the command. Refusals, authentication failures,
+execution failures, and other security events are still logged.
 .TP
-\fBsafeowner\fR
-Require a root-owned regular executable that is not writable by group or others.
-Every directory in its absolute path must also be root-owned and not writable
-by group or others. Symbolic links in the path are rejected. On Linux elev
-executes the verified file descriptor; scripts and platforms without descriptor
-execution are rejected. Use an explicit path such as \fI/usr/bin/program\fR
-when \fI/bin\fR is a symbolic link.
+.B safeowner
+Require the command to be a root-owned regular file that is not writable by
+group or others, and require every directory on its path to be root-owned and
+not writable by group or others. Symbolic links on the path are rejected. This
+protects against a user replacing the program, but it does not pin the exact
+contents: a legitimate root-owned update is accepted. On platforms without
+descriptor execution, scripts and
+.B safeowner
+rules are refused.
 .TP
-\fBpty\fR
-Run the command on its own pseudo-terminal instead of the caller's.  Without it,
-the caller keeps a descriptor for the very terminal a privileged process reads
-from, which is the classic terminal-hijacking surface; with it, the command gets
-its own session and controlling terminal and elev copies bytes between the two,
-keeping the window size in step.  The caller's terminal is switched to raw mode
-for the duration, so the line discipline that matters is the command's own.  If
-standard input, output and error are not all terminals while a terminal is
-present, the command is refused. If there is no terminal, the child is detached
-from any controlling terminal before execution. Programs that need the real
-terminal device should not be given this option.
+.B pty
+Run the command on its own pseudo-terminal instead of the caller's terminal. The
+command gets a private session and controlling terminal, and
+.B elev
+copies bytes and window-size changes between the two. This closes the classic
+terminal-hijacking surface, at the cost of an extra layer. If any standard stream
+is redirected while a terminal is present, the command is refused. If there is no
+terminal, the command is detached from any controlling terminal. Programs that
+must see the real terminal device should not use this option.
 .TP
-\fBumask=\fR\fImask\fR
-File-creation mask for the command, written in octal (for example
-\fBumask=027\fR).  The value is used exactly as given, in both directions.
-Without this option the mask is exactly \fB022\fR, independent of the caller.
+.BI umask= mask
+Set the command's file-creation mask. The value is octal, for example
+.BR umask=027 .
+Without this option the mask is exactly
+.BR 022 ,
+regardless of the caller.
 .TP
-\fBpersist\fR[\fB=\fR\fIduration\fR]
-Enable authentication caching. After a successful login, the user won't be prompted for a password for the specified \fIduration\fR.
-Units: \fBm\fR (minutes), \fBh\fR (hours), \fBd\fR (days). Example: \fBpersist=15m\fR.
-If no duration is specified, \fBelev\fR uses \fB5m\fR.
-Cached credentials are only trusted when the timestamp file lives in a
-root-owned runtime directory that is not writable by group or others.
-Each timestamp is scoped to the invoking user, controlling terminal session, and target user, so one
-cached authentication covers every command the user is authorized for under
-that target. Rules without
-\fBpersist\fR never reuse a cached credential. \fBnopass\fR rules do not
-create or renew cached credentials, even when combined with \fBpersist\fR.
-For non-TTY invocations, persistence is disabled entirely to avoid sharing a
-single cache across unrelated background sessions.
-The default runtime directory is \fB/var/run/elev\fR, but distributors may
-override it at build time.
-.TP
-\fBkeepenv {\fR\fIVARS\fR\fB}\fR
-Preserve the named variables from the original invoking environment. \fIVARS\fR
-is a comma-separated list. Every syntactically valid environment name of at
-most 128 bytes is accepted; this is explicit administrator policy, including
-names that affect loaders, interpreters, file lookup, or runtime behavior.
-Copied values have a representation bound of 4096 bytes. Slashes, percent
-signs, and control bytes are not policy filters. An absent or overlong copied
-value is left unset.
+.BI persist [= duration ]
+Remember a successful authentication for
+.I duration
+so the user is not prompted again within that period. Units are
+.B m
+(minutes),
+.B h
+(hours), and
+.B d
+(days); for example
+.B persist=15m
+or
+.BR persist=1h .
+Without a value the default is
+.BR 5m .
 .PP
-This does not widen automatic imports. Unrequested \fBTERM\fR and PAM-provided
-TERM, LANG, LANGUAGE, and LC_* values remain subject to the narrow 1024-byte
-printable ASCII filter that rejects \fB/\fR, \fB%\fR, and control bytes. PAM
-cannot introduce other names.
+Cached authentication is only used when the invocation has a real controlling
+terminal. It is tied to the invoking user, that terminal session, and the target
+user, so one successful authentication covers every command the user may run as
+that target. A rule without
+.B persist
+never reuses a cached authentication.
+.B nopass
+rules neither create nor renew one.
 .TP
-\fBsetenv {\fR [\fIVAR\fR ...] [\fIVAR=value\fR ...] \fB}\fR
-Apply a final rule-controlled environment overlay after defaults, PAM, and
-\fBkeepenv\fR. A bare \fIVAR\fR copies it from the unchanged original invoking
-environment; \fB-\fR\fIVAR\fR removes it; \fIVAR\fB=\fR\fIvalue\fR assigns a
-literal, including an empty value; and \fIVAR\fB=$\fR\fIOTHER\fR copies another
-original variable. If a copy source is absent or exceeds the neutral 4096-byte
-representation bound, the target is removed. The dollar form is recognized only
-when \fB$\fR begins the value, so \fBX=x$Y\fR is literal.
+.BI keepenv " {" vars "}"
+Copy the named variables from the caller's environment into the command's
+environment. Names are separated by commas; for example
+.BR "keepenv {TERM,EDITOR}" .
+Every valid environment name is accepted, including names that affect loaders,
+interpreters, path lookup, or language runtimes. Values are copied with a size
+limit, and a value that is absent or too long is left unset.
 .PP
-Every target and copy-source name may be any valid environment name of at most
-128 bytes. Literal, caller-copy, copy-from, and removal actions have no forbidden
-name blacklist. The administrator may therefore override secure defaults such as
-PATH and target identity variables or authorize loader and interpreter controls.
-Caller-copy and copy-from values have the neutral 4096-byte representation
-bound; slashes, percent signs, and control bytes are not rejected. Literal values
-are taken directly from the configuration token: the parser imposes no separate
-value-length limit or safety-character filter. At most one \fBsetenv\fR block is
-allowed per rule, and copy sources are always read before the environment is
-cleared, never from an earlier setenv result.
-
+This option only copies the names you list. It does not widen the automatic
+import of safe
+.B TERM
+and locale values described in
+.BR elev (1).
+.TP
+.BI setenv " {" assignments "}"
+Apply a final environment overlay after the defaults, PAM, and
+.BR keepenv .
+The block accepts:
+.RS
+.IP \(bu 3
+.I VAR
+\(em copy
+.I VAR
+from the caller's original environment;
+.IP \(bu 3
+.BI \- VAR
+\(em remove
+.I VAR
+from the command's environment;
+.IP \(bu 3
+.IB VAR = value
+\(em set
+.I VAR
+to the literal
+.IR value ,
+including an empty value;
+.IP \(bu 3
+.IB VAR =$ OTHER
+\(em copy the caller's original
+.I OTHER
+into
+.IR VAR .
+.RE
+.PP
+The dollar form is recognized only when
+.B $
+begins the value, so
+.B X=x$Y
+is a literal value. A referenced source that is absent or too long removes the
+target instead. At most one
+.B setenv
+block is allowed per rule.
+.PP
+.B keepenv
+and
+.B setenv
+are authoritative administrator choices. They can deliberately override safe
+defaults such as
+.B PATH
+or the target identity variables, and they accept ordinary values without a
+loader-specific blacklist. Treat a rule that uses them as granting the
+corresponding process behavior.
 .SS Matchers
 .TP
-\fIuser\fR
-Specifies the user invoking \fBelev\fR. Can be a \fBusername\fR, a \fB:groupname\fR (prefixed with a colon), or \fB*\fR to match any user.
+.I user
+The user invoking
+.BR elev .
+This may be a login name, a group written with a leading colon (for example
+.BR :wheel ),
+or
+.B *
+to match any user.
 .TP
-\fBas\fR \fItarget\fR
-Specifies the user as whom the command will be run. Use \fB*\fR to allow running as any user.
+.BI as " target"
+The user the command runs as. Use
+.B *
+to allow any target.
 .TP
-\fBcmd\fR \fIcommand\fR [\fIargs\fR]
-Restrict the rule to a specific absolute path of a command.
-If \fIargs\fR are provided, their count must match exactly and each matcher is
-applied to one complete argument.  An argument with no pattern metacharacters is
-literal.  Comma-separated literal alternatives remain supported, for example
-\fBcmd /bin/ls /tmp,/home\fR.  Arguments using \fB*\fR, \fB?\fR, or bracket
-classes are glob patterns; for example, \fBapp-*.service\fR.  A pattern using a
-regular-expression-only quantifier such as \fB+\fR is a restricted regular
-expression; for example, \fB[0-9]+\fR.  The supported regular-expression atoms
-are literals, dot, bracket classes, escaped literals, and the \fB*\fR, \fB+\fR,
-and \fB?\fR quantifiers.  Grouping, alternation, backreferences, lookaround, and
-substring matching are not supported.  Invalid patterns reject the config, as does
-a pattern longer than 1024 bytes.  The argument a pattern is matched against has
-no length limit.
+.BI cmd " command [argument ...]"
+Restrict the rule to an absolute command path and, optionally, to its arguments.
+If arguments are listed, the count must match exactly and each element is
+matched against one complete argument. A final
+.B ...
+matches any number of further arguments, including none.
 .PP
-A final \fB...\fR matcher accepts any number of further arguments, including
-none, so that only the leading arguments are constrained:
-\fBcmd /usr/bin/systemctl restart ...\fR permits restarting any unit.  It must be
-the last matcher, may appear only once, and a rule that needs a literal
-\fB...\fR argument writes it as \fB\\...\fR.  Weigh it carefully: for programs
-that take file, shell, or command arguments, "any further arguments" is
-equivalent to granting the program's full power.
+An argument matcher is interpreted as follows:
+.RS
+.IP \(bu 3
+A matcher with no special characters is literal.
+.IP \(bu 3
+Comma-separated literals are alternatives, for example
+.BR /tmp,/home .
+.IP \(bu 3
+A matcher containing
+.BR * ,
+.BR ? ,
+or a bracket class such as
+.B [0-9]
+is a glob pattern.
+.IP \(bu 3
+A matcher containing a regular-expression quantifier such as
+.B +
+is a restricted regular expression. Supported atoms are literals, dot, bracket
+classes, escaped literals, and the
+.BR * ,
+.BR + ,
+and
+.B ?
+quantifiers. Grouping, alternation, backreferences, lookaround, and substring
+matching are not supported.
+.RE
 .PP
-A backslash quotes the next character before automatic classification.  Thus
-\fBfile\\*name\fR matches the literal argument \fBfile*name\fR, and
-\fBa\\,b\fR matches the single literal argument \fBa,b\fR rather than two
-alternatives.  Unescaped commas select alternatives only when the argument has
-no unescaped pattern metacharacters; in glob or regular-expression arguments a
-comma is an ordinary character.  A trailing backslash is invalid.
+A backslash quotes the next character, so
+.B file\e*name
+matches the literal argument
+.B file*name
+and
+.B a\e,b
+matches the single argument
+.BR a,b .
+A trailing backslash is invalid, and a matcher longer than 1024 bytes is
+rejected. Unescaped commas are alternatives only in an otherwise literal
+matcher; inside a glob or regular expression a comma is an ordinary character.
 .PP
-Before policy is consulted, elev attempts to normalize the requested command.
-A bare name is looked up in elev's own fixed \fBPATH\fR; a relative path is
-completed with the current directory; and \fB//\fR, \fB/./\fR and \fB/../\fR are
-folded out textually. Symbolic links are not resolved, so a policy that names a
-symlinked path keeps working. When this succeeds, the resulting path is used for
-matching, auditing, and execution. If lookup or construction fails, however,
-the original spelling is retained. In particular, an unresolved bare name is
-passed to \fBexecvp\fR(3) after the environment has been rebuilt with the same
-fixed \fBPATH\fR, so a later path lookup does occur in that failure case. A
-\fBcmd\fR rule matches a bare invocation only when the initial lookup found the
-configured executable.
+Be careful with
+.BR ... :
+for a program that takes a file, a shell command, or another program to run,
+"any further arguments" is equivalent to granting that program's full power.
 .TP
-\fBdigest sha256:\fR\fIhex\fR
-Bind a \fBcmd\fR rule to the SHA-256 digest of its executable.  The digest is 64
-hexadecimal characters and must be the final clause on the rule.  elev opens the
-command without following its final symbolic link, hashes that open regular
-file, and on Linux executes the same file descriptor with \fBexecveat\fR(2).
-Digest rules are therefore currently available only on Linux.  The file must be
-owned by \fBroot\fR and not writable by group or others: otherwise its bytes
-could be replaced between the digest and the execution, which the descriptor
-alone cannot prevent.  Script files beginning with a shebang are rejected:
-descriptor execution of scripts is not portable and can conflict with
-close-on-exec handling.  elev never falls back to re-opening the pathname.
+.BI digest " sha256:" hex
+Bind a
+.B cmd
+rule to the exact SHA-256 digest of the executable. The digest is 64 hexadecimal
+characters and must be the last clause in the rule. The file must be root-owned
+and not writable by group or others. Shebang scripts are rejected; use a
+compiled executable when this guarantee is needed. The digest changes whenever
+the program is upgraded, so plan to update the rule.
 .TP
-\fBdenycmd\fR \fIcommand\fR
-An alternative way to explicitly block a specific command path.  The path must be
-absolute.  A denial matches both the resolved path and, when the file exists, any
-other name for the same file, so a symbolic link or an alternate spelling does
-not slip past it.  A permission is never widened this way: it still requires the
-exact configured path.
-This is a policy convenience, not a sandbox or shell escape barrier.
-
+.BI denycmd " command"
+Match every command
+.I except
+the absolute path
+.IR command .
+For a
+.B permit
+rule this means "everything except this command"; for a
+.B deny
+rule it means "nothing except this command may pass". See
+.B DOUBLE NEGATION
+below. The path must be absolute, and the check also recognizes other names for
+the same file, so a symbolic link or an alternate spelling does not slip past a
+denial.
+.SH DOUBLE NEGATION
+.B denycmd
+inverts the command match, and combining it with the rule type can produce a
+double negation. The four combinations are:
+.TP
+.B permit ... cmd X
+Allow X.
+.TP
+.B permit ... denycmd X
+Allow everything except X.
+.TP
+.B deny ... cmd X
+Refuse X.
+.TP
+.B deny ... denycmd X
+Refuse everything except X.
+.PP
+The last form is useful as a final catch-all after a broad permission. For
+example:
+.PP
+.RS 4
+permit :ops as root
+.br
+deny :ops as root denycmd /usr/bin/apt
+.RE
+.PP
+The first rule allows the
+.B ops
+group to run anything as root; the second rule then refuses everything except
+.BR /usr/bin/apt .
+Because the last matching rule wins, the result is that the group may run only
+.BR apt .
 .SH EXAMPLES
-.TP
-\fBpermit :wheel as root\fR
-Allow anyone in the \fBwheel\fR group to run any command as root.
-.TP
-\fBpermit persist=1h user1 as *\fR
-Allow \fBuser1\fR to run as any user, caching their password for 1 hour.
-.TP
-\fBpermit nopass user2 as root cmd /usr/bin/apt update\fR
-Allow \fBuser2\fR to run only \fBapt update\fR as root without a password.
-.TP
-\fBpermit user1 as root cmd /usr/bin/systemctl restart app-*.service\fR
-Allow \fBuser1\fR to restart only service names matched by the complete glob.
-.TP
-\fBpermit user1 as root cmd /bin/kill -9 [0-9]+\fR
-Allow \fBuser1\fR to send signal 9 only to a decimal PID argument.
-.TP
-\fBpermit user1 as root cmd /usr/bin/systemctl restart ...\fR
-Allow \fBuser1\fR to restart any unit, with any further arguments.
-.TP
-\fBpermit safeowner umask=027 :ops as root cmd /usr/local/bin/deploy ...\fR
-Allow the \fBops\fR group to run a local deployment script only while it and its
-directory stay root-owned, and give its output a restrictive file mode.
-.TP
-\fBpermit user1 as root cmd /usr/local/bin/maintenance digest sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\fR
-Allow only the exact opened executable whose SHA-256 is configured.
-.TP
-\fBpermit nopass nolog :wheel as root cmd /usr/bin/id\fR
-Allow members of \fBwheel\fR to run \fBid\fR without authentication or a successful-execution syslog entry; failures remain logged.
-
+Allow the
+.B wheel
+group to run any command as root:
+.PP
+.RS 4
+permit :wheel as root
+.RE
+.PP
+Allow
+.B user1
+to run as any user, remembering the password for one hour:
+.PP
+.RS 4
+permit persist=1h user1 as *
+.RE
+.PP
+Allow
+.B user2
+to run only
+.B apt update
+as root without a password:
+.PP
+.RS 4
+permit nopass user2 as root cmd /usr/bin/apt update
+.RE
+.PP
+Allow
+.B user1
+to restart only service names matching a complete glob:
+.PP
+.RS 4
+permit user1 as root cmd /usr/bin/systemctl restart app-*.service
+.RE
+.PP
+Allow
+.B user1
+to send signal 9 only to a decimal PID:
+.PP
+.RS 4
+permit user1 as root cmd /bin/kill \-9 [0-9]+
+.RE
+.PP
+Allow
+.B user1
+to restart any unit, with any further arguments:
+.PP
+.RS 4
+permit user1 as root cmd /usr/bin/systemctl restart ...
+.RE
+.PP
+Allow the
+.B ops
+group to run a local deployment program only while it and its directory stay
+root-owned, with a restrictive file mode:
+.PP
+.RS 4
+permit safeowner umask=027 :ops as root cmd /usr/local/bin/deploy ...
+.RE
+.PP
+Allow only the exact executable whose SHA-256 is configured:
+.PP
+.RS 4
+permit user1 as root cmd /usr/local/bin/maintenance digest sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+.RE
+.PP
+Allow the
+.B wheel
+group to run
+.B id
+without authentication and without a successful-start log entry; failures are
+still logged:
+.PP
+.RS 4
+permit nopass nolog :wheel as root cmd /usr/bin/id
+.RE
 .SH FILES
 .I /etc/elev/conf
 .SH SEE ALSO
 .BR elev (1),
-.BR elev (7)
+.BR elev (7),
+.BR pam (8)

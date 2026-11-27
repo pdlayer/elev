@@ -186,7 +186,11 @@ pub const Mode = enum { command, shell, login };
 /// Caller-controlled bytes are escaped and passed as a "%s" argument, so a
 /// command line can neither forge a log line nor be read as a format string.
 pub const audit = struct {
+    /// Syslog records are emitted as a sequence of messages no larger than this.
     const max_message: usize = 2048;
+    /// Room reserved at the end of a chunk for the "[part N/M]" marker.
+    const part_reserve: usize = 24;
+    const chunk_size: usize = max_message - part_reserve;
 
     pub const Priority = enum { info, notice, warning };
 
@@ -211,8 +215,10 @@ pub const audit = struct {
     }
 
     pub fn record(event: Event) void {
-        var storage: [max_message]u8 = undefined;
-        var out = Builder{ .buf = &storage };
+        const allocator = std.heap.c_allocator;
+        var storage = std.ArrayList(u8).empty;
+        defer storage.deinit(allocator);
+        var out = Builder{ .allocator = allocator, .list = &storage };
         out.plain(event.kind);
         out.plain(": user=");
         out.quoted(event.user);
@@ -235,25 +241,49 @@ pub const audit = struct {
                 out.quoted(argument);
             }
         }
+        const message = out.finish();
         const priority: c_int = switch (event.priority) {
             .info => c.LOG_INFO,
             .notice => c.LOG_NOTICE,
             .warning => c.LOG_WARNING,
         };
-        c.syslog(priority, "%s", out.finish().ptr);
+        // A command line can be longer than a single syslog record. Emit it in
+        // numbered parts instead of cutting it off: otherwise a short harmless
+        // argument could push the interesting ones out of the log entirely.
+        if (message.len <= max_message - 1) {
+            emitSyslog(priority, message);
+            return;
+        }
+        const parts = (message.len + chunk_size - 1) / chunk_size;
+        var index: usize = 0;
+        while (index < parts) : (index += 1) {
+            const start = index * chunk_size;
+            const end = @min(start + chunk_size, message.len);
+            var line: [max_message]u8 = undefined;
+            @memcpy(line[0 .. end - start], message[start..end]);
+            const suffix: []const u8 = std.mem.print(line[end - start ..], " [part {d}/{d}]", .{
+                index + 1,
+                parts,
+            }) catch line[end - start .. end - start];
+            line[end - start + suffix.len] = 0;
+            c.syslog(priority, "%s", &line);
+        }
     }
 
-    /// Name of the controlling terminal without the "/dev/" prefix.
+    fn emitSyslog(priority: c_int, bytes: []const u8) void {
+        var line: [max_message]u8 = undefined;
+        const len = @min(bytes.len, line.len - 1);
+        @memcpy(line[0..len], bytes[0..len]);
+        line[len] = 0;
+        c.syslog(priority, "%s", &line);
+    }
+
+    /// Name of the controlling terminal without the "/dev/" prefix. It is only
+    /// reported when elev actually has one: stdin may refer to a terminal that
+    /// belongs to a different session and can be chosen by the caller.
     pub fn ttyName(buf: []u8) ?[]const u8 {
-        var fd: std.posix.fd_t = 0;
-        var opened = false;
-        if (std.posix.openat(std.posix.AT.FDCWD, "/dev/tty", .{ .CLOEXEC = true }, 0)) |value| {
-            fd = value;
-            opened = true;
-        } else |_| {}
-        defer if (opened) {
-            _ = c.close(fd);
-        };
+        const fd = std.posix.openat(std.posix.AT.FDCWD, "/dev/tty", .{ .CLOEXEC = true }, 0) catch return null;
+        defer _ = c.close(fd);
         const raw = c.ttyname(fd) orelse return null;
         var name = std.mem.span(raw);
         if (std.mem.startsWith(u8, name, "/dev/")) name = name["/dev/".len..];
@@ -263,26 +293,24 @@ pub const audit = struct {
     }
 
     const Builder = struct {
-        buf: []u8,
-        len: usize = 0,
-        truncated: bool = false,
+        allocator: std.mem.Allocator,
+        list: *std.ArrayList(u8),
+        failed: bool = false,
 
-        fn room(self: *Builder, count: usize) bool {
-            if (self.len + count + 1 > self.buf.len) {
-                self.truncated = true;
-                return false;
-            }
-            return true;
+        fn append(self: *Builder, bytes: []const u8) void {
+            self.list.appendSlice(self.allocator, bytes) catch {
+                self.failed = true;
+            };
         }
 
         fn byte(self: *Builder, ch: u8) void {
-            if (!self.room(1)) return;
-            self.buf[self.len] = ch;
-            self.len += 1;
+            self.list.append(self.allocator, ch) catch {
+                self.failed = true;
+            };
         }
 
         fn plain(self: *Builder, bytes: []const u8) void {
-            for (bytes) |ch| self.byte(ch);
+            self.append(bytes);
         }
 
         fn quoted(self: *Builder, bytes: []const u8) void {
@@ -292,28 +320,15 @@ pub const audit = struct {
                     self.byte(ch);
                     continue;
                 }
-                if (!self.room(4)) break;
                 const digits = "0123456789abcdef";
-                self.byte('\\');
-                self.byte('x');
-                self.byte(digits[ch >> 4]);
-                self.byte(digits[ch & 0x0f]);
+                self.append(&.{ '\\', 'x', digits[ch >> 4], digits[ch & 0x0f] });
             }
             self.byte('"');
         }
 
-        fn finish(self: *Builder) [:0]u8 {
-            if (self.truncated) {
-                const mark = "...";
-                const start = if (self.len + mark.len + 1 > self.buf.len)
-                    self.buf.len - mark.len - 1
-                else
-                    self.len;
-                @memcpy(self.buf[start..][0..mark.len], mark);
-                self.len = start + mark.len;
-            }
-            self.buf[self.len] = 0;
-            return self.buf[0..self.len :0];
+        fn finish(self: *Builder) []const u8 {
+            if (self.failed) self.append("... [incomplete: out of memory]");
+            return self.list.items;
         }
     };
 };
@@ -578,21 +593,27 @@ test "equivalent spellings of one file share an identity" {
 }
 
 test "audit messages escape caller controlled bytes" {
-    var storage: [64]u8 = undefined;
-    var out = audit.Builder{ .buf = &storage };
+    var storage = std.ArrayList(u8).empty;
+    defer storage.deinit(std.testing.allocator);
+    var out = audit.Builder{ .allocator = std.testing.allocator, .list = &storage };
     out.plain("denied: user=");
     out.quoted("al\nice\"");
     try std.testing.expectEqualStrings("denied: user=\"al\\x0aice\\x22\"", out.finish());
 }
 
-test "audit messages are truncated with a marker instead of overflowing" {
-    var storage: [16]u8 = undefined;
-    var out = audit.Builder{ .buf = &storage };
-    out.plain("0123456789abcdefghij");
+test "audit messages keep arguments past the old 2048 byte limit" {
+    var storage = std.ArrayList(u8).empty;
+    defer storage.deinit(std.testing.allocator);
+    var out = audit.Builder{ .allocator = std.testing.allocator, .list = &storage };
+    out.plain("started: cmd=");
+    var filler: [5000]u8 = undefined;
+    @memset(&filler, 'A');
+    out.quoted(&filler);
+    out.plain(" ");
+    out.quoted("--exec=/bin/sh");
     const message = out.finish();
-    try std.testing.expect(out.truncated);
-    try std.testing.expect(message.len < storage.len);
-    try std.testing.expect(std.mem.endsWith(u8, message, "..."));
+    try std.testing.expect(std.mem.endsWith(u8, message, "\"--exec=/bin/sh\""));
+    try std.testing.expect(message.len > 5000);
 }
 
 test "watched signals are recorded instead of terminating the process" {

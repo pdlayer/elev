@@ -86,9 +86,6 @@ pub fn main(init: std.process.Init) !void {
 
     _ = util;
 
-    if (options.check) std.process.exit(try runCheck(init.io, allocator, &options));
-    if (options.list) std.process.exit(try runList(init.io, allocator, &options));
-
     const current = c.getpwuid(c.getuid()) orelse {
         try writeAll(init.io, std.Io.File.stderr(), "elev: getpwuid\n");
         std.process.exit(1);
@@ -104,7 +101,11 @@ pub fn main(init: std.process.Init) !void {
     const tty = common.audit.ttyName(&tty_buf);
     if (options.reset_timestamp) pam.resetPersistence(init.io, allocator, current_user) catch std.process.exit(1);
     if (options.reset_all_timestamps) pam.resetAllPersistence(init.io, allocator, current_user) catch std.process.exit(1);
-    if ((options.reset_timestamp or options.reset_all_timestamps) and options.command.len == 0) return;
+    // The timestamp reset is a privileged action, so it runs before --check
+    // gives the setuid privilege up. A bare reset still exits here.
+    if ((options.reset_timestamp or options.reset_all_timestamps) and options.command.len == 0 and !options.check) return;
+    if (options.check) std.process.exit(try runCheck(init.io, allocator, &options));
+    if (options.list) std.process.exit(try runList(init.io, allocator, &options));
 
     var context = common.Context.init(allocator, options.target_user, options.command, options.mode) catch |err| {
         const stderr = std.Io.File.stderr();
@@ -386,8 +387,10 @@ fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8) CliError!Op
             'i' => login = true,
             'C' => {
                 result.check = true;
+                if (result.owned_check_path) |old| allocator.free(old);
+                result.owned_check_path = null;
+                result.check_path = common.config_path;
                 if (c.optarg) |arg| {
-                    if (result.owned_check_path) |old| allocator.free(old);
                     const owned = allocator.dupe(u8, std.mem.span(arg)) catch return error.OutOfMemory;
                     result.owned_check_path = owned;
                     result.check_path = owned;
@@ -573,6 +576,15 @@ test "check takes an optional path and an optional command" {
     var attached = try parseArgs(allocator, &[_][]const u8{ "elev", "-C/tmp/draft" });
     defer attached.deinit(allocator);
     try std.testing.expectEqualStrings("/tmp/draft", attached.check_path);
+}
+
+test "a later bare check returns to the installed policy" {
+    const allocator = std.testing.allocator;
+    var options = try parseArgs(allocator, &[_][]const u8{ "elev", "-C/tmp/draft", "--check" });
+    defer options.deinit(allocator);
+    try std.testing.expect(options.check);
+    try std.testing.expectEqualStrings(common.config_path, options.check_path);
+    try std.testing.expect(options.owned_check_path == null);
 }
 
 test "import module tests" {

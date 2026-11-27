@@ -1,181 +1,211 @@
-.TH ELEV 7 "2026-08-15" "1.0.0" "elev Security Notes"
+.TH ELEV 7 "2026-11-27" "1.0.0" "elev Policy Guide"
 .SH NAME
-elev \- security model and operational notes
+elev \- policy and security guide
 .SH DESCRIPTION
-\fBelev\fR(1) is a small setuid command runner backed by PAM and a compact policy
-language. It is intended to answer the "run this command as another user under a
-simple local policy" problem.
+.B elev
+runs one command as another user under a small local policy. It is an
+alternative to tools such as
+.BR sudo (8)
+when the problem is simply "let these users run this command as root, with a
+short and readable rule".
 .PP
-It is not a containment system. If you need process isolation, filesystem view
-restrictions, namespaces, seccomp, or broader application sandboxing, use tools
-built for that job such as \fBbwrap\fR(1).
-.SH SECURITY MODEL
+This page explains how to write policy that does what you mean. The individual
+settings are documented in
+.BR elev (5);
+the command itself is documented in
+.BR elev (1).
+.SH WHAT ELEV IS NOT
+.B elev
+is not a sandbox and does not contain the program it runs. Once a rule permits a
+program, that program has the full power of the target user, including the
+ability to run other programs, read files, and change the system in whatever way
+the target user can.
+.PP
+In particular:
 .IP \(bu 3
-Policy parsing starts only after every configuration-path directory and the
-regular configuration file have been opened without following symbolic links,
-verified as root-owned and not writable by group or others, and checked for an
-identity change while opening.
+Do not permit shells, interpreters, editors, pagers, or file managers unless you
+intend to grant everything those programs can do.
 .IP \(bu 3
-Authentication is delegated to PAM.
+.B deny
+and
+.B denycmd
+are policy conveniences, not an escape barrier. They refuse a command before it
+starts. They cannot stop a permitted program from doing the same thing by another
+route.
 .IP \(bu 3
-The parent process keeps PAM credentials and the PAM session alive while the
-command runs, then closes both after the command exits.
+If you need process isolation, a restricted filesystem view, namespaces, or
+system-call filtering, use a tool built for that, such as
+.BR bwrap (1),
+in addition to or instead of
+.BR elev .
+.SH DESIGNING RULES
+.SS Prefer exact commands
+Name the full path in
+.B cmd
+rules. A bare command name is looked up in the system path before the policy
+decision, so a rule that names an absolute path is easier to reason about and
+does not depend on where the caller happens to be.
+.SS Constrain arguments
+Arguments are matched one by one against the complete argument string. Prefer
+literal arguments first, then narrow globs, and use a restricted regular
+expression only when a glob cannot express the value.
+.PP
+The trailing
+.B ...
+matcher grants every remaining argument. For a program such as
+.B systemctl
+that is often exactly what you want. For a program that accepts a file, a shell
+fragment, or the name of another program, it is equivalent to granting that
+program outright. Constrain the leading arguments as tightly as you can before
+using it.
+.PP
+Remember that a broad pattern grants every input it matches, not just the ones
+you had in mind. A rule that permits an editor with any file argument is a rule
+that permits editing any file the target user can edit.
+.SS Use the right kind of rule
+The last matching rule wins, so a policy can be built in two layers:
 .IP \(bu 3
-The child process drops privileges, sanitizes the environment, and executes the
-target command.
+Start with a broad permission, then add
+.B deny
+rules for the commands or targets you want to exclude.
 .IP \(bu 3
-Authentication persistence is limited to real TTY sessions, stored in a
-root-owned runtime directory, and scoped to the invoking and target user, so a
-single authentication covers every command the user is authorized for under
-that target. Bare \fBpersist\fR rules default to 5 minutes.
-.IP \(bu 3
-Before policy is consulted, elev attempts to resolve the requested command using
-its fixed \fBPATH\fR or the current directory and textually normalizes path
-components. On success, that result is matched, logged, and executed. Resolution
-failure retains the original spelling; an unresolved bare name can consequently
-undergo a later \fBexecvp\fR(3) lookup after the same fixed \fBPATH\fR is installed.
-.IP \(bu 3
-Descriptors 0, 1 and 2 are guaranteed to be open before elev opens anything
-else, so a caller cannot arrange for a privileged file to become elev's standard
-error. Descriptors the caller left open above 2 are closed in the child before
-the command starts.
-.IP \(bu 3
-The runtime directory is opened once and validated through that descriptor;
-timestamp and lock files are reached only relative to it, never by re-resolving a
-pathname.
-.IP \(bu 3
-Audit records are written to the \fBauthpriv\fR facility under elev's own
-identity, and contain the invoking user, the target, the terminal, the line of the
-rule that decided the outcome, and the full argument vector with non-printable
-bytes escaped. A caller cannot forge the program name in the log by choosing
-\fBargv[0]\fR, nor inject extra log lines through a command argument.
-.IP \(bu 3
-\fB\-C\fR gives up the setuid privilege permanently before it opens the policy
-file, and neither authenticates nor executes nor logs. It therefore reads only
-what the caller can read, and cannot be used to quote an unreadable file back
-through a parse diagnostic. The decision it prints is the one the invoking user
-would get.
-.IP \(bu 3
-A shell invocation is not a special case in the policy: \fB\-s\fR and \fB\-i\fR
-resolve to the target user's shell, which is then matched, logged, and executed
-like any other command. \fB\-i\fR additionally renames \fBargv[0]\fR and changes
-to the target's home directory after privileges have been dropped to the target.
-.IP \(bu 3
-A terminating or stopping signal never leaves the terminal in the state elev put
-it in: the signal is recorded, echo and the saved line discipline are restored,
-and only then does the signal take effect. Signals that arrive while the command
-runs are forwarded to it.
-.IP \(bu 3
-A rule may put the command on its own pseudo-terminal, so that the caller keeps
-no descriptor for a terminal a privileged process reads from.
-.SH NON-GOALS
-.IP \(bu 3
-\fBelev\fR does not try to sandbox the program you allowed.
-.IP \(bu 3
-\fBelev\fR does not make shells, interpreters, editors, pagers, package managers,
-or other complex programs "safe" once you permit them.
-.IP \(bu 3
-\fBdenycmd\fR and \fBdeny\fR rules are not meant to stop deliberate shell tricks.
-They do recognize the same file under another name, but a user who may run an
-interpreter can always reach the same effect by other means. They are a
-convenience guardrail for policy authors, not a boundary.
-.SH POLICY GUIDANCE
-.IP \(bu 3
-Prefer exact command paths in \fBcmd\fR rules.
-.IP \(bu 3
-Prefer literal arguments, then narrow glob patterns, and use restricted regular
-expressions only when a glob cannot express the required argument.  Every
-pattern matches one complete argument, but an overly broad pattern still grants
-all matching inputs to the privileged command.
-.IP \(bu 3
-A trailing \fB...\fR grants every remaining argument. For \fBsystemctl\fR or a
-purpose-built script that is usually what you want; for anything that accepts a
-file, a shell fragment, or another command to run, it is equivalent to granting
-that program outright. Constrain the leading arguments as tightly as you can
-before reaching for it.
-.IP \(bu 3
-\fBsafeowner\fR is the cheap version of \fBdigest\fR: it does not pin the
-contents, so it does not detect a legitimate root-owned update, but it does
-refuse a command that its own group or anyone else could rewrite, and it needs no
-maintenance after package upgrades. Every path component must be a trusted,
-root-owned directory, with no symbolic links. Scripts and platforms without
-descriptor execution are rejected.
-.IP \(bu 3
-Without \fBumask=\fR, the command mask is exactly \fB022\fR, independent of
-the caller. An explicit value is also used exactly.
-.IP \(bu 3
-Add \fBpty\fR to rules that run interactive programs on a shared terminal. It
-closes the terminal-hijacking surface, at the cost of an extra layer between the
-command and the caller's terminal: elev relays bytes and window size changes, and
-the caller's terminal is in raw mode while the command runs. It is skipped when
-there is no terminal; the child is detached from any controlling terminal.
-When any standard stream is redirected while a terminal is present, elev refuses
-the command.
-.IP \(bu 3
-A \fBdigest\fR rule verifies the bytes of an opened executable and on Linux
-executes that same descriptor, avoiding a hash-then-reopen race.  The file must
-also be root-owned and unwritable by group or others, so that its contents cannot
-be rewritten in place between the two steps.  It detects
-replacement after policy review; it does not protect against an attacker who can
-modify the root-owned policy or the running elev process.  Package upgrades
-require updating the configured digest.  elev never falls back to pathname
-execution when descriptor execution fails.  Shebang scripts are rejected from
-digest rules; use a compiled executable when this guarantee is required.
-.IP \(bu 3
-Prefer small allowlists over broad user or group grants.
-.IP \(bu 3
-Treat \fBnopass\fR as a strong trust decision.
-.IP \(bu 3
-Use \fBnolog\fR only when successful command audit entries are intentionally unwanted. It does not suppress denials, authentication failures, TTY requirements, execution failures, or other security events.
-.IP \(bu 3
-Treat \fBkeepenv\fR and \fBsetenv\fR as authoritative administrator policy.
-They accept every valid bounded environment name and can deliberately expose
-loader, interpreter, path-search, identity, or other unsafe process behavior.
-Explicit copied values have only neutral size and representation bounds. Literal
-\fBsetenv\fR values are not passed through that value checker and the parser sets
-no separate value-length or safety-character limit. This is separate from
-automatic unrequested TERM and PAM environment import, which keep the narrow
-TERM/locale name and value filters. A referenced setenv source is read from the
-unchanged caller environment, never from an earlier setenv result.
-.IP \(bu 3
-Prefer exact command paths in rules. A bare command name is looked up through
-\fBelev\fR's fixed \fBPATH\fR before the policy decision; when found, a
-\fBcmd\fR rule can match the resolved path. If it is not found, the bare spelling
-is retained and normally does not match an absolute \fBcmd\fR rule.
-.IP \(bu 3
-Do not grant shells or interpreters unless you intend to grant their full power.
+Or start with a narrow permission and add more narrow permissions as needed.
+.PP
+A
+.B deny
+rule with
+.B cmd
+refuses exactly that command. A
+.B deny
+rule with
+.B denycmd
+refuses everything except that command; this is the double negation described in
+.BR "elev (5)".
+.PP
+Be conservative with
+.BR "*" .
+.B "as *"
+allows running as every user, including root, and
+.B user
+.B *
+applies the rule to everyone. Both are occasionally useful for a final
+catch-all, but they are easy to leave broader than intended.
+.SS Protecting the program itself
+.B safeowner
+refuses a command whose file, or any directory above it, is writable by its
+group or by other users, or is reached through a symbolic link. It is cheap and
+needs no maintenance across upgrades. It does not pin the exact contents: a
+legitimate root-owned update is accepted, and so is a malicious one if an
+attacker can already write to a root-owned location.
+.PP
+.B digest
+pins the exact SHA-256 of the executable. Use it when you need to detect any
+change at all. The cost is maintenance: every upgrade of the program requires a
+policy update, and a forgotten update refuses a command that used to work.
+.PP
+Neither option protects against an attacker who can already edit the policy or
+the running
+.B elev
+binary. Protect the configuration tree and the binary with normal system
+permissions.
+.SS Authentication
+A rule without
+.B nopass
+asks the invoking user for their password. Use
+.B persist
+to avoid repeated prompts on the same terminal.
+.PP
+.B nopass
+removes authentication entirely for the rule. Treat it as a statement that the
+listed users are always allowed to run the command, with no proof of identity.
+It is appropriate for a narrow, non-destructive command; it is not appropriate
+for a broad grant.
+.SS Terminal handling
+Add
+.B pty
+to rules that run interactive programs on a shared terminal. The command gets
+its own pseudo-terminal and the caller keeps no descriptor for the terminal the
+privileged program reads from. The trade-off is an extra relay between the
+command and the caller's terminal.
+.SS Environment
+The command starts with a clean environment. If a rule needs specific variables,
+list them in
+.B keepenv
+or set them in
+.BR setenv .
+These options are authoritative: they can expose loader, interpreter,
+path-lookup, and identity variables on purpose. Review such rules as carefully as
+the command rules themselves.
+.PP
+Without
+.BR umask= ,
+the command creates files with a mask of
+.BR 022 ,
+regardless of the caller's own mask.
+.SH AUDITING
+.B elev
+writes to the system log in the
+.B authpriv
+facility. A successful start is recorded as
+.BR started ,
+a refusal as
+.BR denied ,
+and failures as
+.BR "auth failed" ,
+.BR "password required" ,
+.BR "start failed" ,
+or
+.BR "start status pipe failed" .
+Records include the invoking user, the target user, the terminal if there is
+one, the full command line, and the policy rule that decided the outcome.
+.PP
+The command line is escaped so that an argument cannot forge a log line. A long
+command line is written as several numbered log records rather than being cut
+off, so a harmless leading argument cannot push an interesting later argument
+out of the log.
+.PP
+.B nolog
+suppresses only the successful
+.B started
+record. Refusals, authentication failures, and execution failures are always
+logged.
 .SH OPERATIONS
-.IP \(bu 3
-Install the binary setuid root and keep the configuration tree owned by root and
-unwritable by group or others. Review broad keepenv and setenv grants as direct
-administrator authorization of the resulting process environment; elev does not
-second-guess such policy with variable-name blacklists. Remember that a setuid
-dynamic loader may strip some incoming variables before elev starts, while a
-literal or copy-from assignment can reconstruct them for the target program.
-.IP \(bu 3
-Review PAM policy in \fI/etc/pam.d/elev\fR for the local platform. Linux,
-FreeBSD, NetBSD, OpenBSD, and macOS may require different PAM stack entries.
-.IP \(bu 3
-Use \fBelev -k\fR to invalidate cached authentication for the current user and TTY.
-.IP \(bu 3
-Use \fBelev \-\-check\fR after editing \fI/etc/elev/conf\fR, and
-\fBelev \-\-check=\fIfile\fR on a draft before installing it: an invalid line
-rejects the whole file, so a mistake that is only found on the next invocation has
-already removed the way to fix it. Run it as root, since it reads the file with
-the caller's own privileges.
+Install
+.B elev
+setuid root, as the package does. The binary must be owned by root and must not
+be writable by anyone else. The configuration file and the directories above it
+must also be root-owned and not writable by group or others; otherwise
+.B elev
+refuses to use the policy.
+.PP
+Review
+.I /etc/pam.d/elev
+for the local platform. A default profile is installed, but systems with a
+different PAM layout may need local adjustments.
+.PP
+After editing the policy, run:
+.PP
+.RS 4
+.B elev \-\-check
+.RE
+.PP
+to verify that the whole file parses. To test a draft before installing it, run:
+.PP
+.RS 4
+.B elev \-\-check=\fIfile\fR
+.RE
+.PP
+Since
+.B \-C
+reads the file with the caller's own privileges, run it as root when checking
+the installed policy.
+.PP
+To forget cached authentication for the current terminal, run
+.BR "elev \-k" .
+To forget every cached authentication for the invoking user, run
+.BR "elev \-K" .
 .SH SEE ALSO
 .BR elev (1),
 .BR elev (5),
 .BR bwrap (1),
 .BR pam (8)
-
-.SH CONCURRENT AUTHENTICATION
-Interactive PAM conversations for the same invoking user and controlling terminal
-are serialized.  A waiting invocation rechecks a configured
-.B persist
-credential after it acquires the terminal authentication lock, so a successful
-concurrent authentication can satisfy it without a second password prompt.
-The lock is released before the requested command starts; invocations on other
-terminals and
-.B nopass
-rules are not serialized.
