@@ -552,11 +552,13 @@ fn resolveExecFd(rule: *const common.Rule, command: [*:0]const u8) !c_int {
     return -1;
 }
 
+const VerifiedCommand = struct { fd: c_int, script: bool };
+
 /// Opens the command that policy already approved and proves it is the same
 /// object the decision was made about. Without this the child would execve()
 /// the pathname again after the PAM conversation, so a symlink swapped during
 /// the password prompt would run something the policy never matched.
-fn openVerifiedCommand(context: *const common.Context, command: [*:0]const u8) !c_int {
+fn openVerifiedCommand(context: *const common.Context, command: [*:0]const u8) !VerifiedCommand {
     const fd = std.posix.openat(std.posix.AT.FDCWD, std.mem.span(command), .{ .CLOEXEC = true }, 0) catch
         return error.OpenFailed;
     errdefer _ = c.close(fd);
@@ -565,7 +567,11 @@ fn openVerifiedCommand(context: *const common.Context, command: [*:0]const u8) !
     if ((st.st_mode & c.S_IFMT) != c.S_IFREG) return error.NotRegularFile;
     const expected = context.command_id orelse return error.CommandChanged;
     if (st.st_dev != expected.dev or st.st_ino != expected.ino) return error.CommandChanged;
-    return fd;
+    // execveat(AT_EMPTY_PATH) cannot launch a script: the kernel has no pathname
+    // to pass to the interpreter. Scripts take the /proc/self/fd route instead.
+    var magic: [2]u8 = undefined;
+    const got = c.read(fd, &magic, magic.len);
+    return .{ .fd = fd, .script = got == 2 and magic[0] == '#' and magic[1] == '!' };
 }
 
 fn verificationFailure(fds: *[2]c_int, err: anyerror) noreturn {
@@ -699,11 +705,14 @@ fn runChild(context: *const common.Context, rule: *const common.Rule, env: *cons
     // Every absolute command is executed through a descriptor opened here, while
     // the child still has the privilege to open it and before any caller-controlled
     // delay, so the file that runs is the file policy matched.
+    var exec_script = false;
     const exec_fd = if (rule.digest != null or rule.safeowner)
         resolveExecFd(rule, command) catch |err| verificationFailure(fds, err)
-    else if (std.mem.indexOfScalar(u8, std.mem.span(command), '/') != null)
-        openVerifiedCommand(context, command) catch |err| verificationFailure(fds, err)
-    else
+    else if (std.mem.indexOfScalar(u8, std.mem.span(command), '/') != null) blk: {
+        const verified = openVerifiedCommand(context, command) catch |err| verificationFailure(fds, err);
+        exec_script = verified.script;
+        break :blk verified.fd;
+    } else
         -1;
     if (c.initgroups(target_name, context.target_gid) != 0) childFail(fds, errnoPtr().*, "initgroups");
     if (c.setgid(context.target_gid) != 0) childFail(fds, errnoPtr().*, "setgid");
@@ -723,9 +732,20 @@ fn runChild(context: *const common.Context, rule: *const common.Rule, env: *cons
     writeExecStatus(fds[1], 0);
     if (exec_fd >= 0) {
         if (builtin.target.os.tag == .linux) {
-            const linux_argv: [*:null]const ?[*:0]const u8 = @ptrCast(argv);
-            const linux_env: [*:null]const ?[*:0]const u8 = @ptrCast(environ);
-            _ = std.os.linux.execveat(exec_fd, "", linux_argv, linux_env, .{ .SYMLINK_NOFOLLOW = false, .EMPTY_PATH = true });
+            if (exec_script) {
+                // A script needs a pathname for its interpreter. Keep the verified
+                // descriptor open across exec and name it through /proc, so the
+                // bytes that run are still the ones fstat approved.
+                _ = c.fcntl(exec_fd, c.F_SETFD, @as(c_int, 0));
+                var path_buf: [64]u8 = undefined;
+                if (std.mem.printSentinel(&path_buf, "/proc/self/fd/{d}", .{exec_fd}, 0)) |path| {
+                    _ = c.execve(path.ptr, argv, environ);
+                } else |_| {}
+            } else {
+                const linux_argv: [*:null]const ?[*:0]const u8 = @ptrCast(argv);
+                const linux_env: [*:null]const ?[*:0]const u8 = @ptrCast(environ);
+                _ = std.os.linux.execveat(exec_fd, "", linux_argv, linux_env, .{ .SYMLINK_NOFOLLOW = false, .EMPTY_PATH = true });
+            }
         } else {
             writeExecStatus(fds[1], 126);
             _ = dprintf(c.STDERR_FILENO, "elev: descriptor execution is unsupported on this operating system\n");
