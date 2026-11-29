@@ -465,10 +465,12 @@ fn reset(io: std.Io, allocator: std.mem.Allocator, user: []const u8, all: bool) 
         prefix = std.mem.print(&prefix_buf, "{s}_", .{user_hash}) catch return error.PersistenceFailed;
     } else {
         var name_buf: [max_name]u8 = undefined;
-        if (persistName(io, user_z.ptr, null, &name_buf)) |name| {
-            prefix = std.mem.print(&prefix_buf, "{s}_", .{name}) catch return error.PersistenceFailed;
-            try unlinkEntry(dir.fd, name.ptr);
-        }
+        // Without a controlling terminal there is no way to name the caller's
+        // ticket. Silently succeeding here would report a cleared cache while
+        // leaving it live, so this is an error instead.
+        const name = persistName(io, user_z.ptr, null, &name_buf) orelse return error.PersistenceFailed;
+        prefix = std.mem.print(&prefix_buf, "{s}_", .{name}) catch return error.PersistenceFailed;
+        try unlinkEntry(dir.fd, name.ptr);
     }
     if (prefix.len != 0) try unlinkMatching(dir.fd, prefix);
     var notty_buf: [max_name]u8 = undefined;

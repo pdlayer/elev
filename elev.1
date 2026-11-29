@@ -87,6 +87,12 @@ only rules for that target (or for any target) are shown.
 The list shows rules, not final decisions: the last matching rule wins.
 Environment settings and the other rule options are not shown. An empty result
 prints nothing and exits successfully.
+.PP
+Like
+.BR \-C ,
+listing gives up the setuid privilege before the policy file is opened, so it
+shows the rules of a policy the invoking user can read and does not disclose the
+contents of a root-only file.
 .TP
 .BR \-h , " " \-\-help
 Show command-line help and exit.
@@ -99,7 +105,12 @@ in its name and in the target user's home directory. No command may be given.
 Forget the invoking user's cached authentication for the current terminal. If no
 command is given,
 .B elev
-exits after resetting it.
+exits after resetting it. When no controlling terminal can be identified, the
+reset fails and
+.B elev
+exits with status 1 rather than reporting a cache that it did not clear; use
+.B \-K
+to clear every terminal.
 .TP
 .BR \-K , " " \-\-reset\-all\-timestamps
 Forget all cached authentications for the invoking user, on every terminal. If no

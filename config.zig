@@ -268,7 +268,10 @@ fn parseRuleLineDiagnostic(allocator: std.mem.Allocator, line: []const u8, diag:
             const cmd = (tokens.next() catch return fail(diag, error.MissingCommand, null)) orelse
                 return fail(diag, error.MissingCommand, null);
             if (cmd.len == 0 or cmd[0] != '/') return fail(diag, error.AbsolutePathRequired, cmd);
-            rule.cmd = try allocator.dupe(u8, cmd);
+            // Store the canonical spelling: policy compares argv[0] after the same
+            // normalisation, so "/usr//bin/rm/" must not become a rule that can
+            // never match (which would silently disable a deny).
+            rule.cmd = try common.canonicalizeAbsolute(allocator, cmd);
             while (tokens.next() catch return fail(diag, error.UnterminatedToken, null)) |arg| {
                 if (std.mem.eql(u8, arg, "denycmd")) return fail(diag, error.UnexpectedToken, arg);
                 if (std.mem.eql(u8, arg, "digest")) {
@@ -303,7 +306,7 @@ fn parseRuleLineDiagnostic(allocator: std.mem.Allocator, line: []const u8, diag:
             // The invoked command is resolved to an absolute path before policy is
             // consulted, so a relative denycmd could never match.
             if (denied.len == 0 or denied[0] != '/') return fail(diag, error.AbsolutePathRequired, denied);
-            rule.deny_cmd = try allocator.dupe(u8, denied);
+            rule.deny_cmd = try common.canonicalizeAbsolute(allocator, denied);
         } else {
             return fail(diag, error.UnexpectedToken, token);
         }
@@ -575,17 +578,33 @@ pub fn matchRule(rule: *const common.Rule, context: *const common.Context) bool 
         if (!command_match and rule.rule_type == .deny)
             command_match = sameFile(rule.cmd_id, context.command_id);
         if (!command_match) return false;
-        if (rule.trailing) {
-            if (context.command.len < rule.argc + 1) return false;
-        } else {
-            if (context.command.len != rule.argc + 1) return false;
-        }
-        for (rule.args[0..rule.argc], 0..) |argument_opt, index| {
-            const argument = argument_opt.?;
-            if (!pattern.matches(argument, pattern.classify(argument), context.command[index + 1])) return false;
+        // No argument matchers means "any arguments"; only an explicit list (or
+        // "...") constrains the tail.
+        if (rule.argc != 0) {
+            if (rule.trailing) {
+                if (context.command.len < rule.argc + 1) return false;
+            } else {
+                if (context.command.len != rule.argc + 1) return false;
+            }
+            for (rule.args[0..rule.argc], 0..) |argument_opt, index| {
+                const argument = argument_opt.?;
+                const value = context.command[index + 1];
+                // An absolute-path matcher names a location; a ".." component would
+                // let the argument step out of the directory the pattern describes.
+                if (argument.len != 0 and argument[0] == '/' and hasParentComponent(value)) return false;
+                if (!pattern.matches(argument, pattern.classify(argument), value)) return false;
+            }
         }
     }
     return true;
+}
+
+fn hasParentComponent(path: []const u8) bool {
+    var components = std.mem.splitScalar(u8, path, '/');
+    while (components.next()) |part| {
+        if (std.mem.eql(u8, part, "..")) return true;
+    }
+    return false;
 }
 
 test "duration parser preserves elev units" {
@@ -796,6 +815,38 @@ test "trailing ellipsis accepts further arguments and only at the end" {
     const extra = [_][]const u8{ "/bin/x", "...", "more" };
     try std.testing.expect(matchRule(&literal, &.{ .user = "alice", .target_name = "root", .command = &dots }));
     try std.testing.expect(!matchRule(&literal, &.{ .user = "alice", .target_name = "root", .command = &extra }));
+}
+
+test "a cmd rule without argument matchers accepts any arguments" {
+    const allocator = std.testing.allocator;
+    var deny = (try parseRuleLine(allocator, "deny alice as root cmd /usr/bin/rm")).?;
+    defer deny.deinit(allocator);
+    const bare = [_][]const u8{"/usr/bin/rm"};
+    const with_args = [_][]const u8{ "/usr/bin/rm", "-rf", "/" };
+    try std.testing.expect(matchRule(&deny, &.{ .user = "alice", .target_name = "root", .command = &bare }));
+    try std.testing.expect(matchRule(&deny, &.{ .user = "alice", .target_name = "root", .command = &with_args }));
+
+    var permit = (try parseRuleLine(allocator, "permit alice as root cmd /usr/bin/id")).?;
+    defer permit.deinit(allocator);
+    const id_args = [_][]const u8{ "/usr/bin/id", "-u" };
+    try std.testing.expect(matchRule(&permit, &.{ .user = "alice", .target_name = "root", .command = &id_args }));
+}
+
+test "command paths are canonicalised before they are stored" {
+    const allocator = std.testing.allocator;
+    var rule = (try parseRuleLine(allocator, "deny alice as root cmd /usr//bin/./rm/")).?;
+    defer rule.deinit(allocator);
+    try std.testing.expectEqualStrings("/usr/bin/rm", rule.cmd.?);
+}
+
+test "an absolute argument matcher refuses a parent component" {
+    const allocator = std.testing.allocator;
+    var rule = (try parseRuleLine(allocator, "permit alice as root cmd /usr/bin/tee -a /var/log/app/*")).?;
+    defer rule.deinit(allocator);
+    const ok = [_][]const u8{ "/usr/bin/tee", "-a", "/var/log/app/x.log" };
+    const escape = [_][]const u8{ "/usr/bin/tee", "-a", "/var/log/app/../../../root/x" };
+    try std.testing.expect(matchRule(&rule, &.{ .user = "alice", .target_name = "root", .command = &ok }));
+    try std.testing.expect(!matchRule(&rule, &.{ .user = "alice", .target_name = "root", .command = &escape }));
 }
 
 test "umask and safeowner are parsed as rule options" {

@@ -99,7 +99,10 @@ pub fn main(init: std.process.Init) !void {
     defer allocator.free(current_user);
     var tty_buf: [common.max_path]u8 = undefined;
     const tty = common.audit.ttyName(&tty_buf);
-    if (options.reset_timestamp) pam.resetPersistence(init.io, allocator, current_user) catch std.process.exit(1);
+    if (options.reset_timestamp) pam.resetPersistence(init.io, allocator, current_user) catch {
+        writeAll(init.io, std.Io.File.stderr(), "elev: -k: no controlling terminal to identify cached authentication\n") catch {};
+        std.process.exit(1);
+    };
     if (options.reset_all_timestamps) pam.resetAllPersistence(init.io, allocator, current_user) catch std.process.exit(1);
     // The timestamp reset is a privileged action, so it runs before --check
     // gives the setuid privilege up. A bare reset still exits here.
@@ -318,6 +321,13 @@ fn listMatches(rule: *const common.Rule, context: *const common.Context, filter_
 }
 
 fn runList(io: std.Io, allocator: std.mem.Allocator, options: *const Options) !u8 {
+    // Listing reads the policy, which may be root-only. Do it without the setuid
+    // privilege, like --check: a user who cannot read the file does not get its
+    // contents through elev.
+    if (!dropPrivileges()) {
+        try writeAll(io, std.Io.File.stderr(), "elev: could not drop privileges\n");
+        return 1;
+    }
     var context = common.Context.init(allocator, options.target_user, &.{}, .command) catch {
         try writeAll(io, std.Io.File.stderr(), "elev: list: user lookup failed\n");
         return 1;

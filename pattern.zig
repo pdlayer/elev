@@ -142,31 +142,35 @@ fn globMatch(text: []const u8, value: []const u8) bool {
             while (p < text.len and text[p] == '*') p += 1;
             star_after = p;
             star_value = v;
-        } else if (p < text.len and text[p] == '?') {
+        } else if (p < text.len and text[p] == '?' and value[v] != '/') {
             p += 1;
             v += 1;
         } else if (p < text.len and text[p] == '[') {
             const close = classEnd(text, p) orelse return false;
-            if (classMatches(text[p + 1 .. close], value[v])) {
+            if (value[v] != '/' and classMatches(text[p + 1 .. close], value[v])) {
                 p = close + 1;
                 v += 1;
-            } else if (!retryGlob(star_after, &p, &star_value, &v, value.len)) return false;
+            } else if (!retryGlob(star_after, &p, &star_value, &v, value)) return false;
         } else {
             var next = p;
             if (next < text.len and text[next] == '\\') next += 1;
             if (next < text.len and text[next] == value[v]) {
                 p = next + 1;
                 v += 1;
-            } else if (!retryGlob(star_after, &p, &star_value, &v, value.len)) return false;
+            } else if (!retryGlob(star_after, &p, &star_value, &v, value)) return false;
         }
     }
     while (p < text.len and text[p] == '*') p += 1;
     return p == text.len;
 }
 
-fn retryGlob(star_after: ?usize, p: *usize, star_value: *usize, v: *usize, value_len: usize) bool {
+/// A wildcard never crosses a path separator: `*`, `?` and bracket classes match
+/// inside one component only, as a shell glob does. Otherwise a pattern such as
+/// /var/log/app/* would also accept /var/log/app/../../etc/shadow.
+fn retryGlob(star_after: ?usize, p: *usize, star_value: *usize, v: *usize, value: []const u8) bool {
     const after = star_after orelse return false;
-    if (star_value.* == value_len) return false;
+    if (star_value.* == value.len) return false;
+    if (value[star_value.*] == '/') return false;
     star_value.* += 1;
     v.* = star_value.*;
     p.* = after;
@@ -306,6 +310,15 @@ test "classification, escaping, alternatives, and full matching" {
     try std.testing.expect(!matches("app-*.service", .glob, "evil-app-api.service"));
     try std.testing.expect(matches("[0-9]+", .regex, "12345"));
     try std.testing.expect(!matches("[0-9]+", .regex, "12x"));
+}
+
+test "glob wildcards never cross a path separator" {
+    try std.testing.expect(matches("/var/log/app/*", .glob, "/var/log/app/x.log"));
+    try std.testing.expect(!matches("/var/log/app/*", .glob, "/var/log/app/../../etc/shadow"));
+    try std.testing.expect(!matches("*", .glob, "a/b"));
+    try std.testing.expect(!matches("?", .glob, "/"));
+    try std.testing.expect(!matches("[!x]", .glob, "/"));
+    try std.testing.expect(matches("a*b", .glob, "axxb"));
 }
 
 test "invalid escapes and classes fail validation" {

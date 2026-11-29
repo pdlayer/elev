@@ -465,13 +465,20 @@ pub const Context = struct {
 
         const count = c.getgroups(0, null);
         if (count == -1) return error.GroupsLookupFailed;
-        if (count > 0) {
-            result.groups = try allocator.alloc(c.gid_t, @intCast(count));
+        const supplied: usize = @intCast(count);
+        // getgroups(2) lists supplementary groups only. The effective gid and the
+        // passwd primary gid are memberships too, and a group-scoped deny must not
+        // slip past just because a session did not materialise them as extras.
+        const total = supplied + 2;
+        {
+            result.groups = try allocator.alloc(c.gid_t, total);
             errdefer allocator.free(result.groups);
-            result.group_names = try allocator.alloc(?[]u8, @intCast(count));
+            result.group_names = try allocator.alloc(?[]u8, total);
             errdefer allocator.free(result.group_names);
             @memset(result.group_names, null);
-            if (c.getgroups(count, result.groups.ptr) == -1) return error.GroupsLookupFailed;
+            if (supplied != 0 and c.getgroups(count, result.groups.ptr) == -1) return error.GroupsLookupFailed;
+            result.groups[supplied] = c.getegid();
+            result.groups[supplied + 1] = current.*.pw_gid;
             for (result.groups, 0..) |gid, index| {
                 if (c.getgrgid(gid)) |group|
                     result.group_names[index] = try allocator.dupe(u8, std.mem.span(group.*.gr_name));

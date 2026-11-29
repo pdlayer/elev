@@ -552,6 +552,28 @@ fn resolveExecFd(rule: *const common.Rule, command: [*:0]const u8) !c_int {
     return -1;
 }
 
+/// Opens the command that policy already approved and proves it is the same
+/// object the decision was made about. Without this the child would execve()
+/// the pathname again after the PAM conversation, so a symlink swapped during
+/// the password prompt would run something the policy never matched.
+fn openVerifiedCommand(context: *const common.Context, command: [*:0]const u8) !c_int {
+    const fd = std.posix.openat(std.posix.AT.FDCWD, std.mem.span(command), .{ .CLOEXEC = true }, 0) catch
+        return error.OpenFailed;
+    errdefer _ = c.close(fd);
+    var st: c.struct_stat = undefined;
+    if (c.fstat(fd, &st) != 0) return error.StatFailed;
+    if ((st.st_mode & c.S_IFMT) != c.S_IFREG) return error.NotRegularFile;
+    const expected = context.command_id orelse return error.CommandChanged;
+    if (st.st_dev != expected.dev or st.st_ino != expected.ino) return error.CommandChanged;
+    return fd;
+}
+
+fn verificationFailure(fds: *[2]c_int, err: anyerror) noreturn {
+    writeExecStatus(fds[1], 126);
+    _ = dprintf(c.STDERR_FILENO, "elev: command verification failed: %s\n", @errorName(err).ptr);
+    c._exit(1);
+}
+
 /// An explicit policy value is authoritative; otherwise use the fixed default.
 fn effectiveUmask(configured: ?u16) u16 {
     return configured orelse 0o022;
@@ -674,11 +696,15 @@ fn runChild(context: *const common.Context, rule: *const common.Rule, env: *cons
     if (pty) |device| {
         attachPty(device, fds);
     } else if (rule.pty and c.setsid() == -1) childFail(fds, errnoPtr().*, "setsid");
-    const exec_fd = resolveExecFd(rule, command) catch |err| {
-        writeExecStatus(fds[1], 126);
-        _ = dprintf(c.STDERR_FILENO, "elev: command verification failed: %s\n", @errorName(err).ptr);
-        c._exit(1);
-    };
+    // Every absolute command is executed through a descriptor opened here, while
+    // the child still has the privilege to open it and before any caller-controlled
+    // delay, so the file that runs is the file policy matched.
+    const exec_fd = if (rule.digest != null or rule.safeowner)
+        resolveExecFd(rule, command) catch |err| verificationFailure(fds, err)
+    else if (std.mem.indexOfScalar(u8, std.mem.span(command), '/') != null)
+        openVerifiedCommand(context, command) catch |err| verificationFailure(fds, err)
+    else
+        -1;
     if (c.initgroups(target_name, context.target_gid) != 0) childFail(fds, errnoPtr().*, "initgroups");
     if (c.setgid(context.target_gid) != 0) childFail(fds, errnoPtr().*, "setgid");
     if (c.setuid(context.target_uid) != 0) childFail(fds, errnoPtr().*, "setuid");
@@ -1023,7 +1049,9 @@ test "safeowner accepts a root owned command and refuses a caller owned path" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const allocator = std.testing.allocator;
-    const path = try allocator.printSentinel(".zig-cache/tmp/{s}/command", .{tmp.sub_path}, 0);
+    var cwd_buf: [c.PATH_MAX]u8 = undefined;
+    const cwd = if (c.getcwd(&cwd_buf, cwd_buf.len)) |value| std.mem.span(value) else return error.SkipZigTest;
+    const path = try allocator.printSentinel("{s}/.zig-cache/tmp/{s}/command", .{ cwd, tmp.sub_path }, 0);
     defer allocator.free(path);
     const fd = try std.posix.openat(std.posix.AT.FDCWD, path, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .CLOEXEC = true }, 0o700);
     _ = c.close(fd);

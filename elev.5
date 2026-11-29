@@ -60,7 +60,7 @@ permit nopass :wheel as root cmd /usr/bin/id
 .br
 deny alice as root cmd /usr/bin/rm
 .br
-permit bob as * safeowner persist=10m
+permit bob as root safeowner cmd /usr/local/bin/deploy ... persist=10m
 .RE
 .SS Rule types
 .TP
@@ -241,7 +241,12 @@ A matcher containing
 .BR ? ,
 or a bracket class such as
 .B [0-9]
-is a glob pattern.
+is a glob pattern. A wildcard never matches a slash:
+.B *
+and
+.B ?
+match within a single path component, and a bracket class cannot match
+.BR / .
 .IP \(bu 3
 A matcher containing a regular-expression quantifier such as
 .B +
@@ -254,6 +259,15 @@ and
 quantifiers. Grouping, alternation, backreferences, lookaround, and substring
 matching are not supported.
 .RE
+.PP
+When a matcher starts with
+.BR / ,
+an argument that contains a
+.B ..
+component is rejected rather than matched, so a pattern such as
+.B /var/log/app/*
+cannot be satisfied by
+.BR /var/log/app/../../etc/shadow .
 .PP
 A backslash quotes the next character, so
 .B file\e*name
