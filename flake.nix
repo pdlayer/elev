@@ -1,5 +1,5 @@
 {
-  description = "elev: a simple sudo alternative";
+  description = "elev: run commands as another user under a short policy";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
