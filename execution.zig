@@ -611,16 +611,39 @@ fn attachPty(pty: *const Pty, fds: *[2]c_int) void {
     if (slave > 2) _ = c.close(slave);
 }
 
-/// Runs until the command's side is gone, draining output that is still buffered
-/// when it exits.
-fn relayPty(pty: *Pty, terminal_fd: c_int) void {
+/// Copies what is still buffered on the master once the command has exited. A
+/// background process may keep writing, so the drain is bounded.
+fn drainPty(pty: *Pty, terminal_fd: c_int) void {
+    var buffer: [4096]u8 = undefined;
+    var watch = [_]c.struct_pollfd{.{ .fd = pty.master, .events = c.POLLIN, .revents = 0 }};
+    var rounds: usize = 0;
+    while (rounds < 256) : (rounds += 1) {
+        if (c.poll(&watch, 1, 0) <= 0 or watch[0].revents == 0) return;
+        const count = c.read(pty.master, &buffer, buffer.len);
+        if (count <= 0) return;
+        writeAllFd(terminal_fd, buffer[0..@intCast(count)]) catch return;
+    }
+}
+
+/// How often the relay checks whether the command itself has exited.
+const relay_exit_check_ms: c_int = 200;
+
+/// Runs until the command has exited or its side of the terminal is gone. A
+/// background process that keeps the slave open does not keep elev waiting.
+fn relayPty(pty: *Pty, terminal_fd: c_int, pid: c.pid_t) void {
     var buffer: [4096]u8 = undefined;
     var watch = [_]c.struct_pollfd{
         .{ .fd = terminal_fd, .events = c.POLLIN, .revents = 0 },
         .{ .fd = pty.master, .events = c.POLLIN, .revents = 0 },
     };
     while (true) {
-        if (c.poll(&watch, 2, -1) < 0) {
+        if (childExited(pid)) {
+            drainPty(pty, terminal_fd);
+            return;
+        }
+        const ready = c.poll(&watch, 2, relay_exit_check_ms);
+        if (ready == 0) continue;
+        if (ready < 0) {
             if (errnoPtr().* != c.EINTR) return;
             if (common.signals.taken()) |signo| {
                 if (signo == .WINCH) pty.syncSize(terminal_fd);
@@ -652,6 +675,14 @@ fn stdioIsTerminal(io: std.Io) bool {
     return (std.Io.File.stdin().isTty(io) catch false) and
         (std.Io.File.stdout().isTty(io) catch false) and
         (std.Io.File.stderr().isTty(io) catch false);
+}
+
+/// Running as a different, unprivileged account. That process must not keep the
+/// caller's terminal as its controlling terminal, or it could push input into
+/// the caller's (more privileged) shell with TIOCSTI. It is isolated even
+/// without the pty option.
+fn lowersPrivilege(context: *const common.Context) bool {
+    return context.target_uid != 0 and context.target_uid != context.uid;
 }
 
 fn ptyModeAllowed(controlling_terminal: bool, all_terminal: bool, any_terminal: bool) bool {
@@ -701,7 +732,7 @@ fn runChild(context: *const common.Context, rule: *const common.Rule, env: *cons
     _ = c.close(fds[0]);
     if (pty) |device| {
         attachPty(device, fds);
-    } else if (rule.pty and c.setsid() == -1) childFail(fds, errnoPtr().*, "setsid");
+    } else if ((rule.pty or lowersPrivilege(context)) and c.setsid() == -1) childFail(fds, errnoPtr().*, "setsid");
     // Every absolute command is executed through a descriptor opened here, while
     // the child still has the privilege to open it and before any caller-controlled
     // delay, so the file that runs is the file policy matched.
@@ -717,7 +748,6 @@ fn runChild(context: *const common.Context, rule: *const common.Rule, env: *cons
     if (c.initgroups(target_name, context.target_gid) != 0) childFail(fds, errnoPtr().*, "initgroups");
     if (c.setgid(context.target_gid) != 0) childFail(fds, errnoPtr().*, "setgid");
     if (c.setuid(context.target_uid) != 0) childFail(fds, errnoPtr().*, "setuid");
-    _ = c.umask(0o077);
     _ = c.umask(@intCast(effectiveUmask(rule.umask)));
     if (!secureEnv(rule, context, env)) childFail(fds, errnoPtr().*, "secure_env");
     if (home) |directory| {
@@ -754,9 +784,10 @@ fn runChild(context: *const common.Context, rule: *const common.Rule, env: *cons
     } else if (std.mem.indexOfScalar(u8, std.mem.span(command), '/') != null) {
         _ = c.execve(command, argv, environ);
     } else {
-        // Equivalent to execvpe with the environment just built, and unlike it,
-        // present outside glibc.
-        _ = c.execvp(command, argv);
+        // A bare name is left unresolved only when it is not in the fixed system
+        // path. It is not searched for anywhere else, in particular not in a
+        // PATH that keepenv or setenv may have supplied.
+        errnoPtr().* = c.ENOENT;
     }
     const err = errnoPtr().*;
     const status: u8 = if (err == c.ENOENT or err == c.ENOTDIR) 127 else if (err == c.EACCES or err == c.EPERM or err == c.EISDIR) 126 else 125;
@@ -771,7 +802,24 @@ fn waitStatus(status: u32) c_int {
     return 1;
 }
 
+/// True once the child has exited, without reaping it.
+fn childExited(pid: c.pid_t) bool {
+    var info: c.siginfo_t = std.mem.zeroes(c.siginfo_t);
+    if (c.waitid(c.P_PID, @intCast(pid), &info, c.WEXITED | c.WNOHANG | c.WNOWAIT) != 0)
+        return errnoPtr().* == c.ECHILD;
+    return info.si_signo != 0;
+}
+
+/// Waits for the exit first without reaping: while the child is a zombie its pid
+/// cannot be reused, so a signal elev forwards in the meantime (with its root
+/// privilege) cannot reach an unrelated process. Forwarding is switched off
+/// before the pid is released.
 fn waitChild(pid: c.pid_t) ?c_int {
+    var info: c.siginfo_t = undefined;
+    while (c.waitid(c.P_PID, @intCast(pid), &info, c.WEXITED | c.WNOWAIT) == -1) {
+        if (errnoPtr().* != c.EINTR) break;
+    }
+    common.signals.forwardTo(0);
     var status: c_int = undefined;
     while (c.waitpid(pid, &status, 0) == -1) {
         // Keep waiting, so the terminal is restored only after the command is gone.
@@ -852,6 +900,17 @@ pub fn run(io: std.Io, allocator: std.mem.Allocator, context: *const common.Cont
             terminal.restore(context);
             return error.PtyFailed;
         }
+    } else if (lowersPrivilege(context) and terminal.saved and all_terminal) {
+        // Automatic isolation: a private pty when every stream is the terminal.
+        // Otherwise the child only gets a new session (runChild), which already
+        // takes the caller's terminal away as its controlling terminal.
+        pty = Pty.open(terminal.fd);
+        if (pty) |*device| {
+            if (!terminal.makeRaw()) {
+                device.close();
+                pty = null;
+            }
+        }
     }
     const watched = if (pty == null) &common.signals.on_wait else &common.signals.on_wait_pty;
     var fds = pipeCloexec() catch {
@@ -907,7 +966,7 @@ pub fn run(io: std.Io, allocator: std.mem.Allocator, context: *const common.Cont
         }),
     }
     _ = c.close(fds[0]);
-    if (pty) |*device| relayPty(device, terminal.fd);
+    if (pty) |*device| relayPty(device, terminal.fd, pid);
     const status = waitChild(pid) orelse wait_failed: {
         common.audit.record(.{
             .kind = "wait failed",
@@ -1185,4 +1244,10 @@ test "an unsafe inherited value is dropped as if the variable were unset" {
     const copied = slot orelse return error.TestUnexpectedResult;
     defer c.free(copied);
     try std.testing.expectEqualStrings("../../tmp/evil", std.mem.span(copied));
+}
+
+test "isolation applies when running as another unprivileged account" {
+    try std.testing.expect(lowersPrivilege(&.{ .user = "root", .uid = 0, .target_uid = 1000, .target_name = "bob", .command = &.{} }));
+    try std.testing.expect(!lowersPrivilege(&.{ .user = "alice", .uid = 1000, .target_uid = 0, .target_name = "root", .command = &.{} }));
+    try std.testing.expect(!lowersPrivilege(&.{ .user = "alice", .uid = 1000, .target_uid = 1000, .target_name = "alice", .command = &.{} }));
 }

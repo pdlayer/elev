@@ -55,7 +55,6 @@ pub fn main(init: std.process.Init) !void {
     if (!ensureStdFds()) std.process.exit(1);
     common.audit.open();
     const allocator = std.heap.c_allocator;
-    _ = init.minimal.environ;
     var args_it = std.process.Args.Iterator.init(init.minimal.args);
     var argv = std.ArrayList([]const u8).empty;
     defer argv.deinit(allocator);
@@ -84,8 +83,6 @@ pub fn main(init: std.process.Init) !void {
     };
     defer options.deinit(allocator);
 
-    _ = util;
-
     const current = c.getpwuid(c.getuid()) orelse {
         try writeAll(init.io, std.Io.File.stderr(), "elev: getpwuid\n");
         std.process.exit(1);
@@ -99,8 +96,11 @@ pub fn main(init: std.process.Init) !void {
     defer allocator.free(current_user);
     var tty_buf: [common.max_path]u8 = undefined;
     const tty = common.audit.ttyName(&tty_buf);
-    if (options.reset_timestamp) pam.resetPersistence(init.io, allocator, current_user) catch {
-        writeAll(init.io, std.Io.File.stderr(), "elev: -k: no controlling terminal to identify cached authentication\n") catch {};
+    if (options.reset_timestamp) pam.resetPersistence(init.io, allocator, current_user) catch |err| {
+        writeAll(init.io, std.Io.File.stderr(), switch (err) {
+            error.NoTerminal => "elev: -k: no controlling terminal to identify cached authentication\n",
+            else => "elev: -k: could not remove cached authentication\n",
+        }) catch {};
         std.process.exit(1);
     };
     if (options.reset_all_timestamps) pam.resetAllPersistence(init.io, allocator, current_user) catch std.process.exit(1);
@@ -126,7 +126,7 @@ pub fn main(init: std.process.Init) !void {
     };
     defer context.deinit(allocator);
 
-    var rules = config.parseConfig(allocator, common.config_path) catch |err| {
+    var rules = config.parseConfigRedacted(allocator, common.config_path) catch |err| {
         if (err != error.ReportedFatal)
             try writeAll(init.io, std.Io.File.stderr(), "elev: config: parse error\n");
         std.process.exit(1);
@@ -168,7 +168,7 @@ pub fn main(init: std.process.Init) !void {
     defer allocator.free(scope_data);
     var scope_buffer: [17]u8 = undefined;
     const scope = pam.buildCacheScope(scope_data, &scope_buffer);
-    var session = pam.authenticate(init.io, allocator, context.user, scope, scope_data, match.nopass, match.persist, options.non_interactive) catch |err| {
+    var session = pam.authenticate(init.io, allocator, context.user, context.target_name, scope, scope_data, match.nopass, match.persist, options.non_interactive) catch |err| {
         const stderr = std.Io.File.stderr();
         switch (err) {
             error.PasswordRequired => {
@@ -181,6 +181,17 @@ pub fn main(init: std.process.Init) !void {
                     .detail = rule_detail,
                 });
                 try writeAll(init.io, stderr, "elev: a password is required\n");
+            },
+            error.TerminalRequired => {
+                common.audit.record(.{
+                    .kind = "terminal required",
+                    .user = context.user,
+                    .target = context.target_name,
+                    .tty = tty,
+                    .command = context.command,
+                    .detail = rule_detail,
+                });
+                try writeAll(init.io, stderr, "elev: a terminal is required to authenticate\n");
             },
             error.AuthenticationCoordinationFailed => {
                 common.audit.record(.{
@@ -249,10 +260,12 @@ fn runCheck(io: std.Io, allocator: std.mem.Allocator, options: *const Options) !
     };
     defer rules.deinit(allocator);
 
+    const warnings = config.reportWarnings(&rules);
     var line: [common.max_path + 64]u8 = undefined;
-    try writeAll(io, stdout, std.mem.print(&line, "elev: {s}: ok, {d} rules\n", .{
+    try writeAll(io, stdout, std.mem.print(&line, "elev: {s}: ok, {d} rules, {d} warnings\n", .{
         options.check_path,
         rules.items.items.len,
+        warnings,
     }) catch "elev: ok\n");
     if (options.mode == .command and options.command.len == 0) return 0;
 

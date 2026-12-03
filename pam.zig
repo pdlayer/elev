@@ -4,7 +4,7 @@ const pam = @import("pam");
 
 pub const c = @import("elev_c");
 
-pub const Error = error{ AuthenticationFailed, AuthenticationCoordinationFailed, PasswordRequired, OutOfMemory, PersistenceFailed };
+pub const Error = error{ AuthenticationFailed, AuthenticationCoordinationFailed, PasswordRequired, TerminalRequired, NoTerminal, OutOfMemory, PersistenceFailed };
 
 fn errnoPtr() *c_int {
     return std.c._errno();
@@ -14,11 +14,32 @@ fn isMode(st: c.struct_stat, kind: c.mode_t) bool {
     return (st.st_mode & c.S_IFMT) == kind;
 }
 
-fn openPromptFd(io: std.Io) c_int {
-    const fd = std.posix.openat(std.posix.AT.FDCWD, "/dev/tty", .{ .CLOEXEC = true }, 0) catch -1;
-    if (fd != -1) return fd;
-    if (!(std.Io.File.stdin().isTty(io) catch false)) return -1;
-    return c.STDIN_FILENO;
+/// Prompts are read from and written to the controlling terminal only. stdin is
+/// not a fallback: it may be a terminal of another session, and the
+/// authentication lock is keyed to the controlling terminal anyway.
+fn openPromptFd() c_int {
+    return std.posix.openat(std.posix.AT.FDCWD, "/dev/tty", .{ .CLOEXEC = true }, 0) catch -1;
+}
+
+fn hasPromptTerminal() bool {
+    const fd = openPromptFd();
+    if (fd == -1) return false;
+    _ = c.close(fd);
+    return true;
+}
+
+fn writeFdAll(fd: c_int, bytes: []const u8) bool {
+    var written: usize = 0;
+    while (written < bytes.len) {
+        const n = c.write(fd, bytes[written..].ptr, bytes.len - written);
+        if (n < 0) {
+            if (errnoPtr().* == c.EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        written += @intCast(n);
+    }
+    return true;
 }
 
 /// The controlling terminal, as a path for PAM. When elev has none, nothing is
@@ -36,10 +57,10 @@ fn controllingTtyPath(io: std.Io, buf: [*c]u8, len: usize) bool {
     return true;
 }
 
-fn restoreTerminal(io: std.Io, fd: c_int, old: *const std.posix.termios, changed: bool) void {
+fn restoreTerminal(fd: c_int, old: *const std.posix.termios, changed: bool) void {
     if (!changed) return;
     common.terminalSet(fd, .NOW, old.*) catch {};
-    std.Io.File.stderr().writeStreamingAll(io, "\n") catch {};
+    _ = writeFdAll(fd, "\n");
 }
 
 fn wipeAllocation(allocation: []u8) void {
@@ -84,12 +105,10 @@ fn readPasswordLine(fd: c_int, buf: []u8) ReadOutcome {
 /// a terminal that shows nothing they type: signals are recorded, the terminal is
 /// restored, and only then is the signal re-raised. A stop signal re-prompts once
 /// the process resumes.
-fn readLine(io: std.Io, echo: bool, prompt: ?[*:0]const u8) ?OwnedLine {
-    const fd = openPromptFd(io);
+fn readLine(echo: bool, prompt: ?[*:0]const u8) ?OwnedLine {
+    const fd = openPromptFd();
     if (fd == -1) return null;
-    defer if (fd != c.STDIN_FILENO) {
-        _ = c.close(fd);
-    };
+    defer _ = c.close(fd);
     const storage = std.heap.c_allocator.alloc(u8, max_password + 1) catch return null;
     @memset(storage, 0);
     var line = OwnedLine{ .allocation = storage, .bytes = storage[0..0] };
@@ -112,16 +131,18 @@ fn readLine(io: std.Io, echo: bool, prompt: ?[*:0]const u8) ?OwnedLine {
             };
             changed = true;
         }
+        // The prompt goes to the terminal the answer is read from, so it is
+        // visible even when stderr is redirected.
         if (prompt) |p| {
-            std.Io.File.stderr().writeStreamingAll(io, std.mem.span(p)) catch {
-                restoreTerminal(io, fd, &old, changed);
+            if (!writeFdAll(fd, std.mem.span(p))) {
+                restoreTerminal(fd, &old, changed);
                 line.deinit();
                 return null;
-            };
+            }
         }
 
         const outcome = readPasswordLine(fd, storage[0..max_password]);
-        restoreTerminal(io, fd, &old, changed);
+        restoreTerminal(fd, &old, changed);
         switch (outcome) {
             .line => |len| {
                 line.bytes = storage[0..len];
@@ -273,10 +294,14 @@ fn deviceKey(device: c.dev_t) u64 {
     return @as(@Int(.unsigned, @bitSizeOf(c.dev_t)), @bitCast(device));
 }
 
+/// Without a controlling terminal the lock falls back to one per invoking user,
+/// so PAM modules that need no prompt still work and a module that does prompt
+/// fails with a clear "terminal required" error instead of a lock failure.
 fn authLockName(io: std.Io, user: []const u8, out: *[max_name]u8) Error![:0]const u8 {
-    const device = controllingTtyDevice(io) orelse return error.AuthenticationCoordinationFailed;
     var user_hash_buf: [17]u8 = undefined;
     const user_hash = userHash(user, &user_hash_buf);
+    const device = controllingTtyDevice(io) orelse
+        return std.mem.printSentinel(out, "auth_{s}_notty", .{user_hash}, 0) catch return error.AuthenticationCoordinationFailed;
     return std.mem.printSentinel(out, "auth_{s}_{x}", .{
         user_hash,
         deviceKey(device),
@@ -468,14 +493,11 @@ fn reset(io: std.Io, allocator: std.mem.Allocator, user: []const u8, all: bool) 
         // Without a controlling terminal there is no way to name the caller's
         // ticket. Silently succeeding here would report a cleared cache while
         // leaving it live, so this is an error instead.
-        const name = persistName(io, user_z.ptr, null, &name_buf) orelse return error.PersistenceFailed;
+        const name = persistName(io, user_z.ptr, null, &name_buf) orelse return error.NoTerminal;
         prefix = std.mem.print(&prefix_buf, "{s}_", .{name}) catch return error.PersistenceFailed;
         try unlinkEntry(dir.fd, name.ptr);
     }
     if (prefix.len != 0) try unlinkMatching(dir.fd, prefix);
-    var notty_buf: [max_name]u8 = undefined;
-    const notty = std.mem.printSentinel(&notty_buf, "{s}_notty", .{user_hash}, 0) catch return error.PersistenceFailed;
-    try unlinkEntry(dir.fd, notty.ptr);
 }
 
 pub fn resetPersistence(io: std.Io, allocator: std.mem.Allocator, user: []const u8) Error!void {
@@ -492,6 +514,8 @@ const AppState = struct {
     non_interactive: bool = false,
     /// Set when a prompt was refused, so the failure can be reported precisely.
     refused_prompt: bool = false,
+    /// Set when a module wanted to prompt but there is no controlling terminal.
+    no_terminal: bool = false,
 };
 
 const PamClient = pam.Pam(AppState);
@@ -509,7 +533,11 @@ fn conversation(_: std.mem.Allocator, messages: pam.Messages, app: *AppState) an
                 try std.mem.printSentinel(&prompt_buf, "Password for {s}: ", .{app.user}, 0)
             else
                 try std.mem.printSentinel(&prompt_buf, "{s}", .{prompt.message}, 0);
-            var answer = readLine(app.io, false, text.ptr) orelse return error.Abort;
+            if (!hasPromptTerminal()) {
+                app.no_terminal = true;
+                return error.Abort;
+            }
+            var answer = readLine(false, text.ptr) orelse return error.Abort;
             defer answer.deinit();
             try prompt.respond(answer.bytes);
         },
@@ -518,9 +546,13 @@ fn conversation(_: std.mem.Allocator, messages: pam.Messages, app: *AppState) an
                 app.refused_prompt = true;
                 return error.PromptRefused;
             }
+            if (!hasPromptTerminal()) {
+                app.no_terminal = true;
+                return error.Abort;
+            }
             const prompt_z = try std.heap.c_allocator.dupeSentinel(u8, prompt.message, 0);
             defer std.heap.c_allocator.free(prompt_z);
-            var answer = readLine(app.io, true, prompt_z.ptr) orelse return error.Abort;
+            var answer = readLine(true, prompt_z.ptr) orelse return error.Abort;
             defer answer.deinit();
             try prompt.respond(answer.bytes);
         },
@@ -563,6 +595,9 @@ const AuthFlow = struct {
     client: *PamClient,
     app: *AppState,
     user: [*:0]const u8,
+    /// The account the command runs as. Credentials and the session belong to
+    /// it, while authentication and account checks are for the invoking user.
+    target: [:0]const u8,
     key: [*:0]const u8,
     data: []const u8,
     persist: c_long,
@@ -573,12 +608,14 @@ const AuthFlow = struct {
 
     /// The credentials were not wrong, they were never asked for.
     fn authFailure(self: *AuthFlow) Error {
+        if (self.app.no_terminal) return error.TerminalRequired;
         return if (self.app.refused_prompt) error.PasswordRequired else error.AuthenticationFailed;
     }
 
     fn finish(self: *AuthFlow, skip_authenticate: bool) Error!void {
         if (!skip_authenticate) self.client.authenticate(.{}) catch return self.authFailure();
         self.client.accountMgmt(.{}) catch return error.AuthenticationFailed;
+        self.client.setItem(.{ .user = self.target }) catch return error.AuthenticationFailed;
         self.client.setCred(.{ .action = .establish }) catch return error.AuthenticationFailed;
         self.client.openSession(.{}) catch return error.AuthenticationFailed;
         if (self.persist != 0) try updatePersist(self.io, self.user, self.key, self.data);
@@ -599,6 +636,7 @@ pub fn authenticate(
     io: std.Io,
     allocator: std.mem.Allocator,
     user: []const u8,
+    target: []const u8,
     key: []const u8,
     data: []const u8,
     nopass: bool,
@@ -609,6 +647,8 @@ pub fn authenticate(
     errdefer allocator.free(user_z);
     const key_z = allocator.dupeSentinel(u8, key, 0) catch return error.OutOfMemory;
     defer allocator.free(key_z);
+    const target_z = allocator.dupeSentinel(u8, target, 0) catch return error.OutOfMemory;
+    defer allocator.free(target_z);
     const app = allocator.create(AppState) catch return error.OutOfMemory;
     errdefer allocator.destroy(app);
     app.* = .{ .io = io, .user = user_z, .non_interactive = non_interactive };
@@ -624,7 +664,7 @@ pub fn authenticate(
         const tty_z: [:0]const u8 = tty[0..tty_len :0];
         client.setItem(.{ .tty = tty_z }) catch return error.AuthenticationFailed;
     }
-    var flow = AuthFlow{ .io = io, .client = &client, .app = app, .user = user_z.ptr, .key = key_z.ptr, .data = data, .persist = persistenceForRule(nopass, persist) };
+    var flow = AuthFlow{ .io = io, .client = &client, .app = app, .user = user_z.ptr, .target = target_z, .key = key_z.ptr, .data = data, .persist = persistenceForRule(nopass, persist) };
     const skip_initial = nopass or flow.persistValid();
     if (skip_initial) {
         try flow.finish(true);
@@ -663,8 +703,10 @@ pub fn serializeCacheScope(allocator: std.mem.Allocator, context: *const common.
     return out.toOwnedSlice(allocator);
 }
 
-pub fn hashBytes(bytes: []const u8) c_ulong {
-    var hash: c_ulong = 1469598103934665603;
+/// 64-bit FNV-1a. A fixed width keeps the cache file names identical on 32-bit
+/// and 64-bit systems (c_ulong is 32 bits wide on the former).
+pub fn hashBytes(bytes: []const u8) u64 {
+    var hash: u64 = 1469598103934665603;
     for (bytes) |byte| {
         hash ^= byte;
         hash *%= 1099511628211;
@@ -729,7 +771,7 @@ test "persistence username hash is fixed-width lowercase hex" {
 }
 
 test "persistence hash matches direct C algorithm transcription" {
-    var expected: c_ulong = 1469598103934665603;
+    var expected: u64 = 1469598103934665603;
     for ("abc") |byte| {
         expected ^= byte;
         expected *%= 1099511628211;

@@ -191,6 +191,9 @@ pub const audit = struct {
     /// Room reserved at the end of a chunk for the "[part N/M]" marker.
     const part_reserve: usize = 24;
     const chunk_size: usize = max_message - part_reserve;
+    /// Upper bound on records per event, so one invocation with a huge argument
+    /// vector cannot flood the log. The first parts and the last one are kept.
+    const max_parts: usize = 32;
 
     pub const Priority = enum { info, notice, warning };
 
@@ -257,6 +260,14 @@ pub const audit = struct {
         const parts = (message.len + chunk_size - 1) / chunk_size;
         var index: usize = 0;
         while (index < parts) : (index += 1) {
+            if (parts > max_parts and index >= max_parts - 1 and index != parts - 1) {
+                if (index == max_parts - 1) {
+                    var note: [128]u8 = undefined;
+                    const text = std.mem.printSentinel(&note, "[parts {d}-{d} of {d} omitted]", .{ index + 1, parts - 1, parts }, 0) catch continue;
+                    c.syslog(priority, "%s", text.ptr);
+                }
+                continue;
+            }
             const start = index * chunk_size;
             const end = @min(start + chunk_size, message.len);
             var line: [max_message]u8 = undefined;
@@ -365,13 +376,39 @@ pub const signals = struct {
         std.posix.sigaction(signo, &action, null);
     }
 
+    /// Signals the caller started elev with ignored (for example SIGHUP under
+    /// nohup). They stay ignored, so the command inherits that disposition
+    /// across exec instead of being killed by a forwarded copy.
+    var ignored: u64 = 0;
+
+    fn bit(signo: Sig) u64 {
+        return @as(u64, 1) << @intCast(@backingInt(signo) & 63);
+    }
+
+    fn isIgnored(signo: Sig) bool {
+        var old: std.posix.Sigaction = undefined;
+        std.posix.sigaction(signo, null, &old);
+        const current = old.handler.handler orelse return false;
+        const ign = std.posix.SIG.IGN orelse return false;
+        return @intFromPtr(current) == @intFromPtr(ign);
+    }
+
     pub fn watch(list: []const Sig) void {
         pending.store(0, .monotonic);
-        for (list) |signo| apply(signo, recordSignal);
+        for (list) |signo| {
+            if ((ignored & bit(signo)) != 0 or isIgnored(signo)) {
+                ignored |= bit(signo);
+                continue;
+            }
+            apply(signo, recordSignal);
+        }
     }
 
     pub fn unwatch(list: []const Sig) void {
-        for (list) |signo| apply(signo, std.posix.SIG.DFL);
+        for (list) |signo| {
+            if ((ignored & bit(signo)) != 0) continue;
+            apply(signo, std.posix.SIG.DFL);
+        }
     }
 
     /// Deliver signals that arrive while waiting to the child as well.
@@ -624,6 +661,9 @@ test "audit messages keep arguments past the old 2048 byte limit" {
 }
 
 test "watched signals are recorded instead of terminating the process" {
+    // A background shell may start the test runner with SIGINT ignored.
+    signals.apply(.INT, std.posix.SIG.DFL);
+    signals.ignored &= ~signals.bit(.INT);
     signals.watch(&signals.on_prompt);
     defer signals.unwatch(&signals.on_prompt);
     try std.testing.expect(signals.taken() == null);
@@ -633,4 +673,17 @@ test "watched signals are recorded instead of terminating the process" {
     try std.testing.expect(signals.taken() == null);
     try std.testing.expect(signals.isStop(.TSTP));
     try std.testing.expect(!signals.isStop(received));
+}
+
+test "a signal the caller ignored stays ignored while watched" {
+    const list = [_]signals.Sig{.QUIT};
+    signals.apply(.QUIT, std.posix.SIG.IGN);
+    defer {
+        signals.apply(.QUIT, std.posix.SIG.DFL);
+        signals.ignored &= ~signals.bit(.QUIT);
+    }
+    signals.watch(&list);
+    try std.testing.expect(signals.isIgnored(.QUIT));
+    signals.unwatch(&list);
+    try std.testing.expect(signals.isIgnored(.QUIT));
 }

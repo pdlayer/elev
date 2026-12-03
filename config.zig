@@ -423,8 +423,15 @@ fn parseDigest(value: []const u8) ParseError![32]u8 {
     return result;
 }
 
-fn reportParseError(lineno: usize, diag: Diagnostic) void {
+/// The policy may be unreadable for the caller. When elev parses it with its
+/// privilege, a diagnostic names only the line and the kind of error, never a
+/// value copied from the file.
+pub const Diagnostics = enum { full, redacted };
+
+fn reportParseError(lineno: usize, diag_in: Diagnostic, mode: Diagnostics) void {
     const prefix = "elev: config:{d}: ";
+    var diag = diag_in;
+    if (mode == .redacted and diag.value != null) diag.value = "(value withheld)";
     switch (diag.err) {
         error.EmptyRule => std.debug.print(prefix ++ "empty rule\n", .{lineno}),
         error.ExpectedRuleType => std.debug.print(prefix ++ "expected 'permit' or 'deny'\n", .{lineno}),
@@ -469,9 +476,18 @@ fn reportParseError(lineno: usize, diag: Diagnostic) void {
 }
 
 pub fn parseConfig(allocator: std.mem.Allocator, path: []const u8) ConfigError!RuleList {
+    return parseConfigWith(allocator, path, .full);
+}
+
+/// For the privileged path: diagnostics carry no bytes from the policy file.
+pub fn parseConfigRedacted(allocator: std.mem.Allocator, path: []const u8) ConfigError!RuleList {
+    return parseConfigWith(allocator, path, .redacted);
+}
+
+fn parseConfigWith(allocator: std.mem.Allocator, path: []const u8, mode: Diagnostics) ConfigError!RuleList {
     const fd = try openSecureConfig(allocator, path);
     defer _ = c.close(fd);
-    return readAndParse(allocator, fd);
+    return readAndParse(allocator, fd, mode);
 }
 
 /// For --check, where the file is read with the caller's own privileges and the
@@ -482,10 +498,10 @@ pub fn parseUnprivileged(allocator: std.mem.Allocator, path: []const u8) ConfigE
     const fd = std.posix.openat(std.posix.AT.FDCWD, path_z, .{ .CLOEXEC = true }, 0) catch
         return fatal("open: {s}: {s}", .{ path, errnoText() });
     defer _ = c.close(fd);
-    return readAndParse(allocator, fd);
+    return readAndParse(allocator, fd, .full);
 }
 
-fn readAndParse(allocator: std.mem.Allocator, fd: c_int) ConfigError!RuleList {
+fn readAndParse(allocator: std.mem.Allocator, fd: c_int, mode: Diagnostics) ConfigError!RuleList {
     var contents = std.ArrayList(u8).empty;
     defer contents.deinit(allocator);
     var read_buffer: [8192]u8 = undefined;
@@ -494,10 +510,14 @@ fn readAndParse(allocator: std.mem.Allocator, fd: c_int) ConfigError!RuleList {
         if (count == 0) break;
         contents.appendSlice(allocator, read_buffer[0..count]) catch return error.OutOfMemory;
     }
-    return parseRules(allocator, contents.items);
+    return parseRulesWith(allocator, contents.items, mode);
 }
 
 pub fn parseRules(allocator: std.mem.Allocator, contents: []const u8) ConfigError!RuleList {
+    return parseRulesWith(allocator, contents, .full);
+}
+
+fn parseRulesWith(allocator: std.mem.Allocator, contents: []const u8, mode: Diagnostics) ConfigError!RuleList {
     var list = RuleList{};
     errdefer list.deinit(allocator);
     var lines = std.mem.splitScalar(u8, contents, '\n');
@@ -507,7 +527,7 @@ pub fn parseRules(allocator: std.mem.Allocator, contents: []const u8) ConfigErro
         var diag: Diagnostic = undefined;
         const rule = parseRuleLineDiagnostic(allocator, line, &diag) catch |err| {
             if (err == error.OutOfMemory) return err;
-            reportParseError(lineno, diag);
+            reportParseError(lineno, diag, mode);
             return error.ReportedFatal;
         };
         if (rule) |value| {
@@ -531,6 +551,57 @@ pub fn resolveDenyIdentities(rules: *RuleList) void {
             if (rule.cmd) |cmd| rule.cmd_id = common.fileId(cmd);
         }
     }
+}
+
+fn subjectExists(rule: *const common.Rule) bool {
+    if (!rule.is_group and std.mem.eql(u8, rule.who, "*")) return true;
+    var buf: [common.max_path]u8 = undefined;
+    const name = std.mem.printSentinel(&buf, "{s}", .{rule.who}, 0) catch return false;
+    if (rule.is_group) return c.getgrnam(name.ptr) != null;
+    return c.getpwnam(name.ptr) != null;
+}
+
+/// Problems that do not make the policy invalid but usually mean it does not
+/// say what its author intended. Reported by --check only. Returns the count.
+pub fn reportWarnings(rules: *const RuleList) usize {
+    var count: usize = 0;
+    var broad_permit = false;
+    for (rules.items.items) |*rule| {
+        if (rule.rule_type == .permit and rule.cmd == null) broad_permit = true;
+    }
+    for (rules.items.items) |*rule| {
+        if (!subjectExists(rule)) {
+            std.debug.print("elev: config:{d}: warning: unknown {s}: {s}; this rule never matches\n", .{
+                rule.line,
+                if (rule.is_group) "group" else "user",
+                rule.who,
+            });
+            count += 1;
+        }
+        for (rule.args[0..rule.argc]) |arg_opt| {
+            const arg = arg_opt.?;
+            const kind = pattern.classify(arg);
+            if (kind == .literal) continue;
+            std.debug.print("elev: config:{d}: warning: argument matcher {s} is read as {s}; escape special characters with \\ for a literal\n", .{
+                rule.line,
+                arg,
+                switch (kind) {
+                    .literal => "a literal",
+                    .alternatives => "comma-separated alternatives",
+                    .glob => "a glob pattern",
+                    .regex => "a regular expression",
+                },
+            });
+            count += 1;
+        }
+        const path_denial = (rule.rule_type == .deny and rule.cmd != null) or
+            (rule.rule_type == .permit and rule.deny_cmd != null);
+        if (path_denial and broad_permit) {
+            std.debug.print("elev: config:{d}: warning: a denial by command path does not confine a user who may run other commands (a copy of the program or an interpreter bypasses it)\n", .{rule.line});
+            count += 1;
+        }
+    }
+    return count;
 }
 
 fn sameFile(left: ?common.FileId, right: ?common.FileId) bool {

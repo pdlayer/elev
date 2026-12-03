@@ -28,7 +28,15 @@ When the policy requires authentication,
 asks for the invoking user's password through PAM. A successful authentication
 can be reused for a short time if the matching rule enables
 .BR persist .
-The prompt is read from the controlling terminal.
+The prompt is written to and read from the controlling terminal. Without one,
+a rule that needs a password fails with
+.BR "a terminal is required to authenticate" ;
+PAM modules that do not prompt still work.
+.PP
+The PAM account check is made for the invoking user. Credentials and the PAM
+session are then established for the target user, so session modules such as
+.B pam_limits
+apply the target's settings to the command.
 .PP
 A command may be given as an absolute path, as a path relative to the current
 directory, or as a bare name. A bare name is looked up in the standard system
@@ -68,7 +76,11 @@ is also given, the policy decision for the invoking user is printed as
 .BR permit ,
 or
 .BR "permit nopass" ,
-together with the line number of the matching rule.
+together with the line number of the matching rule. Warnings are also printed
+for rules that are valid but probably not what was meant: an unknown user or
+group, an argument matcher that is read as alternatives, a glob or a regular
+expression, and a denial by command path next to a rule that permits other
+commands.
 .B \-C
 performs no authentication, writes no audit record, and never keeps any special
 privilege while reading the file.

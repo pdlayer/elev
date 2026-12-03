@@ -50,7 +50,14 @@ install: build
 	$(MKDIR) $(DESTDIR)$(FISHCOMPDIR)
 	$(INSTALL_DATA) elev.fish $(DESTDIR)$(FISHCOMPDIR)/elev.fish
 	$(MKDIR) $(DESTDIR)$(PAMDIR)
-	test -f $(DESTDIR)$(PAMDIR)/elev || $(INSTALL_DATA) elev.pam $(DESTDIR)$(PAMDIR)/elev
+	@# Debian-style systems have common-auth instead of system-auth.
+	test -f $(DESTDIR)$(PAMDIR)/elev || { \
+		if [ -f /etc/pam.d/common-auth ] && [ ! -f /etc/pam.d/system-auth ]; then \
+			$(INSTALL_DATA) elev.pam.debian $(DESTDIR)$(PAMDIR)/elev; \
+		else \
+			$(INSTALL_DATA) elev.pam $(DESTDIR)$(PAMDIR)/elev; \
+		fi; \
+	}
 	$(INSTALL) -d -m 700 $(DESTDIR)$(RUNTIME_DIR)
 
 uninstall:

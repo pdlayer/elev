@@ -32,7 +32,7 @@ sudo make install
 
 This installs `elev` setuid root into `/usr/local/bin`, the man pages, completions for bash, zsh and fish, and a PAM profile at `/etc/pam.d/elev` (an existing one is left alone). Use `PREFIX=...` to install somewhere else and `sudo make uninstall` to remove it. BSD make picks up `BSDmakefile` automatically.
 
-The default PAM profile includes `system-auth`. If your distribution uses a different layout, adjust `/etc/pam.d/elev`.
+The PAM profile includes `system-auth` (Arch, Fedora and similar). On systems that only have `common-auth` (Debian, Ubuntu) `make install` installs `elev.pam.debian` instead, and BSD make installs `elev.pam.bsd` (`include system`). For any other layout, adjust `/etc/pam.d/elev`.
 
 ### Arch Linux
 
@@ -62,11 +62,9 @@ On NixOS, add the flake as an input and import its module, which creates the set
 }
 ```
 
-The module does not set up PAM or the policy. In `configuration.nix`:
+The module installs the setuid wrapper and declares the `elev` PAM service. The policy is up to you, in `configuration.nix`:
 
 ```nix
-security.pam.services.elev = { };
-
 environment.etc."elev/conf" = {
   mode = "0644";
   text = ''

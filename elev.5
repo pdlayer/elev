@@ -110,6 +110,12 @@ terminal-hijacking surface, at the cost of an extra layer. If any standard strea
 is redirected while a terminal is present, the command is refused. If there is no
 terminal, the command is detached from any controlling terminal. Programs that
 must see the real terminal device should not use this option.
+.IP
+When the target is neither root nor the invoking user, the command is isolated
+even without this option: it gets its own pseudo-terminal when every standard
+stream is the terminal, and otherwise a new session without a controlling
+terminal. A less privileged command therefore never shares the caller's
+controlling terminal.
 .TP
 .BI umask= mask
 Set the command's file-creation mask. The value is octal, for example
