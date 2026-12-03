@@ -1,6 +1,6 @@
 # elev
 
-elev runs a command as another user, usually root. It does the same job as sudo or doas: an administrator writes a short policy saying who may run what and as whom, and elev checks the password through PAM.
+elev runs a command as another user, usually root. An administrator writes a short policy saying who may run what and as whom, and elev checks the password through PAM when a rule asks for it.
 
 ```
 $ elev id
