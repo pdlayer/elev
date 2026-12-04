@@ -13,6 +13,19 @@ DESTDIR ?=
 
 ZIG ?= zig
 OPTIMIZE ?= ReleaseSafe
+ZIG_FLAGS ?=
+ZIG_ENV ?=
+
+# Systems without GCC's crtbeginS.o (e.g. Chimera Linux with LLVM compiler-rt)
+# fail Zig's native libc detection; fall back to Zig's bundled musl libc.
+ifeq ($(filter clean uninstall,$(MAKECMDGOALS)),)
+ifeq ($(shell uname -s),Linux)
+ifneq ($(shell $(ZIG) libc >/dev/null 2>&1 && echo ok),ok)
+ZIG_ENV := PKG_CONFIG_ALLOW_SYSTEM_CFLAGS=1 PKG_CONFIG_ALLOW_SYSTEM_LIBS=1
+ZIG_FLAGS += -Dtarget=$(shell uname -m)-linux-musl --search-prefix /usr
+endif
+endif
+endif
 
 INSTALL ?= install
 INSTALL_PROGRAM ?= $(INSTALL) -m 4755
@@ -29,10 +42,10 @@ ZIG_OUT := zig-out/bin/$(TARGET)
 all: build
 
 build:
-	$(ZIG) build -Doptimize=$(OPTIMIZE)
+	$(ZIG_ENV) $(ZIG) build -Doptimize=$(OPTIMIZE) $(ZIG_FLAGS)
 
 test:
-	$(ZIG) build test -Doptimize=$(OPTIMIZE)
+	$(ZIG_ENV) $(ZIG) build test -Doptimize=$(OPTIMIZE) $(ZIG_FLAGS)
 
 clean:
 	$(RM_TREE) zig-out .zig-cache zig-pkg src pkg srcpkg

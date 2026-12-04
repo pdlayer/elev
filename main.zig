@@ -506,7 +506,7 @@ test "list filters subjects and target and preserves rule order" {
     var list = try config.parseRules(std.testing.allocator, "permit alice as root cmd /usr/bin/id\n" ++
         "deny :ops as root cmd /usr/bin/id -u\n" ++
         "permit bob as root cmd /usr/bin/id\n" ++
-        "permit alice as daemon cmd /usr/bin/env\n");
+        "permit alice as nobody cmd /usr/bin/env\n");
     defer list.deinit(std.testing.allocator);
     const groups = [_]?[]u8{@constCast("ops")};
     const context = common.Context{ .user = "alice", .group_names = @constCast(&groups), .target_name = "root", .command = &.{} };

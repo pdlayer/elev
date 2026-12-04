@@ -18,7 +18,7 @@ fn isMode(st: c.struct_stat, kind: c.mode_t) bool {
 /// not a fallback: it may be a terminal of another session, and the
 /// authentication lock is keyed to the controlling terminal anyway.
 fn openPromptFd() c_int {
-    return std.posix.openat(std.posix.AT.FDCWD, "/dev/tty", .{ .CLOEXEC = true }, 0) catch -1;
+    return std.posix.openat(std.posix.AT.FDCWD, "/dev/tty", .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0) catch -1;
 }
 
 fn hasPromptTerminal() bool {
