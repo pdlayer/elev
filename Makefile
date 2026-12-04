@@ -3,6 +3,8 @@ BINDIR ?= $(PREFIX)/bin
 DATADIR ?= $(PREFIX)/share
 MANDIR ?= $(DATADIR)/man
 PAMDIR ?= /etc/pam.d
+# Empty: chosen from the PAM layout under $(DESTDIR)$(PAMDIR).
+PAM_PROFILE ?=
 BASHCOMPDIR ?= $(DATADIR)/bash-completion/completions
 ZSHCOMPDIR ?= $(DATADIR)/zsh/site-functions
 FISHCOMPDIR ?= $(DATADIR)/fish/vendor_completions.d
@@ -50,14 +52,22 @@ install: build
 	$(MKDIR) $(DESTDIR)$(FISHCOMPDIR)
 	$(INSTALL_DATA) elev.fish $(DESTDIR)$(FISHCOMPDIR)/elev.fish
 	$(MKDIR) $(DESTDIR)$(PAMDIR)
+	@# An existing profile belongs to the administrator and is kept.
 	@# Debian-style systems have common-auth instead of system-auth.
-	test -f $(DESTDIR)$(PAMDIR)/elev || { \
-		if [ -f /etc/pam.d/common-auth ] && [ ! -f /etc/pam.d/system-auth ]; then \
-			$(INSTALL_DATA) elev.pam.debian $(DESTDIR)$(PAMDIR)/elev; \
-		else \
-			$(INSTALL_DATA) elev.pam $(DESTDIR)$(PAMDIR)/elev; \
+	@if [ -f $(DESTDIR)$(PAMDIR)/elev ]; then \
+		echo "keeping existing $(DESTDIR)$(PAMDIR)/elev"; \
+	else \
+		profile='$(PAM_PROFILE)'; \
+		if [ -z "$$profile" ]; then \
+			if [ -f $(DESTDIR)$(PAMDIR)/common-auth ] && [ ! -f $(DESTDIR)$(PAMDIR)/system-auth ]; then \
+				profile=elev.pam.debian; \
+			else \
+				profile=elev.pam; \
+			fi; \
 		fi; \
-	}
+		echo "$(INSTALL_DATA) $$profile $(DESTDIR)$(PAMDIR)/elev"; \
+		$(INSTALL_DATA) "$$profile" $(DESTDIR)$(PAMDIR)/elev; \
+	fi
 	$(INSTALL) -d -m 700 $(DESTDIR)$(RUNTIME_DIR)
 
 uninstall:
@@ -68,4 +78,13 @@ uninstall:
 	$(RM) $(DESTDIR)$(BASHCOMPDIR)/elev
 	$(RM) $(DESTDIR)$(ZSHCOMPDIR)/_elev
 	$(RM) $(DESTDIR)$(FISHCOMPDIR)/elev.fish
-	$(RM) $(DESTDIR)$(PAMDIR)/elev
+	@# The PAM profile goes only if it is still one of the shipped ones.
+	@f=$(DESTDIR)$(PAMDIR)/elev; \
+	if [ -f "$$f" ]; then \
+		for p in elev.pam elev.pam.debian elev.pam.bsd; do \
+			if cmp -s "$$p" "$$f"; then \
+				echo "$(RM) $$f"; $(RM) "$$f"; exit 0; \
+			fi; \
+		done; \
+		echo "keeping modified $$f"; \
+	fi

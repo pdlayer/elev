@@ -565,11 +565,7 @@ fn subjectExists(rule: *const common.Rule) bool {
 /// say what its author intended. Reported by --check only. Returns the count.
 pub fn reportWarnings(rules: *const RuleList) usize {
     var count: usize = 0;
-    var broad_permit = false;
-    for (rules.items.items) |*rule| {
-        if (rule.rule_type == .permit and rule.cmd == null) broad_permit = true;
-    }
-    for (rules.items.items) |*rule| {
+    for (rules.items.items, 0..) |*rule, index| {
         if (!subjectExists(rule)) {
             std.debug.print("elev: config:{d}: warning: unknown {s}: {s}; this rule never matches\n", .{
                 rule.line,
@@ -594,14 +590,103 @@ pub fn reportWarnings(rules: *const RuleList) usize {
             });
             count += 1;
         }
-        const path_denial = (rule.rule_type == .deny and rule.cmd != null) or
-            (rule.rule_type == .permit and rule.deny_cmd != null);
-        if (path_denial and broad_permit) {
-            std.debug.print("elev: config:{d}: warning: a denial by command path does not confine a user who may run other commands (a copy of the program or an interpreter bypasses it)\n", .{rule.line});
-            count += 1;
+        switch (pathDenialIssue(rules, index)) {
+            .none => {},
+            .bypassable => |line| {
+                if (line == rule.line) {
+                    std.debug.print("elev: config:{d}: warning: denycmd on a rule without cmd does not confine: a copy of the program or an interpreter bypasses it\n", .{rule.line});
+                } else {
+                    std.debug.print("elev: config:{d}: warning: the permit on line {d} lets the same user run any command as the same target, so this denial by path can be bypassed with a copy of the program or an interpreter\n", .{ rule.line, line });
+                }
+                count += 1;
+            },
+            .overridden => |line| {
+                std.debug.print("elev: config:{d}: warning: the later permit on line {d} matches the same user and target and overrides this denial\n", .{ rule.line, line });
+                count += 1;
+            },
         }
     }
     return count;
+}
+
+/// Why a denial by command path may not hold. The payload is the line of the
+/// rule responsible (the rule's own line for a permit that carries denycmd).
+pub const DenialIssue = union(enum) {
+    none,
+    bypassable: usize,
+    overridden: usize,
+};
+
+/// A denial by path only matters for subjects and targets it shares with a
+/// permit that allows any command; unrelated broad permits are not reported.
+pub fn pathDenialIssue(rules: *const RuleList, index: usize) DenialIssue {
+    const items = rules.items.items;
+    const rule = &items[index];
+    const denied: []const u8 = blk: {
+        if (rule.rule_type == .deny) break :blk rule.cmd orelse return .none;
+        // cmd and denycmd cannot share a rule; a permit for one program
+        // carries no denial.
+        if (rule.cmd != null) return .none;
+        break :blk rule.deny_cmd orelse return .none;
+    };
+    // Last match wins: a later permit for any command decides instead.
+    var later = items.len;
+    while (later > index + 1) {
+        later -= 1;
+        const other = &items[later];
+        if (!isAnyCommandPermit(other) or !overlaps(rule, other)) continue;
+        if (other.deny_cmd) |again| if (std.mem.eql(u8, again, denied)) continue;
+        return .{ .overridden = other.line };
+    }
+    if (rule.rule_type == .permit) return .{ .bypassable = rule.line };
+    for (items[0..index]) |*other| {
+        if (isAnyCommandPermit(other) and overlaps(rule, other)) return .{ .bypassable = other.line };
+    }
+    return .none;
+}
+
+fn isAnyCommandPermit(rule: *const common.Rule) bool {
+    return rule.rule_type == .permit and rule.cmd == null;
+}
+
+fn overlaps(a: *const common.Rule, b: *const common.Rule) bool {
+    return subjectsOverlap(a, b) and targetsOverlap(a, b);
+}
+
+fn isEveryone(rule: *const common.Rule) bool {
+    return !rule.is_group and std.mem.eql(u8, rule.who, "*");
+}
+
+fn subjectsOverlap(a: *const common.Rule, b: *const common.Rule) bool {
+    if (isEveryone(a) or isEveryone(b)) return true;
+    if (a.is_group == b.is_group) return std.mem.eql(u8, a.who, b.who);
+    if (a.is_group) return userInGroup(b.who, a.who);
+    return userInGroup(a.who, b.who);
+}
+
+fn targetsOverlap(a: *const common.Rule, b: *const common.Rule) bool {
+    return std.mem.eql(u8, a.as_user, "*") or std.mem.eql(u8, b.as_user, "*") or
+        std.mem.eql(u8, a.as_user, b.as_user);
+}
+
+fn userInGroup(user: []const u8, group: []const u8) bool {
+    var group_buf: [common.max_path]u8 = undefined;
+    const group_z = std.mem.printSentinel(&group_buf, "{s}", .{group}, 0) catch return false;
+    const entry = c.getgrnam(group_z.ptr);
+    if (entry == null) return false;
+    const gid = entry.*.gr_gid;
+    const members = entry.*.gr_mem;
+    if (members != null) {
+        var i: usize = 0;
+        while (members[i] != null) : (i += 1) {
+            if (std.mem.eql(u8, std.mem.span(members[i]), user)) return true;
+        }
+    }
+    var user_buf: [common.max_path]u8 = undefined;
+    const user_z = std.mem.printSentinel(&user_buf, "{s}", .{user}, 0) catch return false;
+    const account = c.getpwnam(user_z.ptr);
+    if (account == null) return false;
+    return account.*.pw_gid == gid;
 }
 
 fn sameFile(left: ?common.FileId, right: ?common.FileId) bool {
@@ -976,4 +1061,23 @@ test "a denial recognizes another name for the same command file" {
     defer strict.deinit(allocator);
     strict.cmd_id = linked;
     try std.testing.expect(!matchRule(&strict, &context));
+}
+
+test "path denial warnings only consider permits for the same user and target" {
+    const allocator = std.testing.allocator;
+    const Case = struct { text: []const u8, index: usize, expected: std.meta.Tag(DenialIssue) };
+    const cases = [_]Case{
+        .{ .text = "permit root as root\ndeny root as root cmd /usr/bin/rm", .index = 1, .expected = .bypassable },
+        .{ .text = "permit * as root\ndeny root as root cmd /usr/bin/rm", .index = 1, .expected = .bypassable },
+        .{ .text = "permit elevtestnobody as root\ndeny root as root cmd /usr/bin/rm", .index = 1, .expected = .none },
+        .{ .text = "permit root as root cmd /usr/bin/id\ndeny root as root cmd /usr/bin/rm", .index = 1, .expected = .none },
+        .{ .text = "deny root as root cmd /usr/bin/rm\npermit root as root", .index = 0, .expected = .overridden },
+        .{ .text = "deny root as root cmd /usr/bin/rm\npermit elevtestnobody as root", .index = 0, .expected = .none },
+        .{ .text = "permit root as root denycmd /usr/bin/rm", .index = 0, .expected = .bypassable },
+    };
+    for (cases) |case| {
+        var rules = try parseRules(allocator, case.text);
+        defer rules.deinit(allocator);
+        try std.testing.expectEqual(case.expected, std.meta.activeTag(pathDenialIssue(&rules, case.index)));
+    }
 }
