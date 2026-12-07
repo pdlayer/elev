@@ -1,6 +1,6 @@
 .{
     .name = .elev,
-    .version = "2.0.1",
+    .version = "2.0.2",
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .translate_c = .{

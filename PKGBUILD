@@ -1,5 +1,5 @@
 pkgname=elev
-pkgver=2.0.1
+pkgver=2.0.2
 pkgrel=1
 pkgdesc="Small PAM-backed setuid command runner"
 arch=('x86_64')
