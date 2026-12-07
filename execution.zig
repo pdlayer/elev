@@ -133,14 +133,13 @@ fn acceptableValue(policy: ValuePolicy, value: []const u8) bool {
     };
 }
 
-fn saveEnv(name: [*:0]const u8, slot: *?[*:0]u8, policy: ValuePolicy, saved_errno: *c_int) bool {
+fn saveEnv(name: [*:0]const u8, slot: *?[:0]u8, policy: ValuePolicy, saved_errno: *c_int) bool {
     slot.* = null;
-    const value = c.getenv(name) orelse return true;
-    if (!acceptableValue(policy, std.mem.span(value))) return true;
-    slot.* = c.strdup(value);
-    if (slot.* != null) return true;
-    saved_errno.* = c.ENOMEM;
-    return false;
+    const raw = c.getenv(name) orelse return true;
+    const value = std.mem.span(raw);
+    if (!acceptableValue(policy, value)) return true;
+    slot.* = dupeZ(value, saved_errno) orelse return false;
+    return true;
 }
 
 fn dupeZ(slice: []const u8, saved_errno: *c_int) ?[:0]u8 {
@@ -169,14 +168,13 @@ fn clearEnvironment() bool {
         if (c.clearenv() == 0) return true;
         if (std.c._errno().* != c.ENOSYS) return false;
     }
+    const allocator = std.heap.c_allocator;
     while (environ != null and environ[0] != null) {
-        const entry: [*:0]u8 = @ptrCast(environ[0]);
-        const eq = c.strchr(entry, '=') orelse return false;
-        const len: usize = @intCast(@intFromPtr(eq) - @intFromPtr(entry));
-        const name: [*c]u8 = @ptrCast(c.calloc(len + 1, 1) orelse return false);
-        defer c.free(name);
-        @memcpy(name[0..len], entry[0..len]);
-        if (c.unsetenv(name) != 0) return false;
+        const entry = std.mem.span(@as([*:0]u8, @ptrCast(environ[0])));
+        const key, _ = std.mem.cutScalar(u8, entry, '=') orelse return false;
+        const name = allocator.dupeSentinel(u8, key, 0) catch return false;
+        defer allocator.free(name);
+        if (c.unsetenv(name.ptr) != 0) return false;
     }
     return true;
 }
@@ -194,7 +192,7 @@ fn applyPamEnv(env: *const std.process.Environ.Map, saved_errno: *c_int) bool {
     return true;
 }
 
-fn applySetenv(rule: *const common.Rule, values: *const [common.max_setenv]?[*:0]u8, saved_errno: *c_int) bool {
+fn applySetenv(rule: *const common.Rule, values: *const [common.max_setenv]?[:0]u8, saved_errno: *c_int) bool {
     for (rule.setenv[0..rule.setenv_count], 0..) |item_opt, i| {
         const item = item_opt.?;
         const name = dupeZ(item.name, saved_errno) orelse return false;
@@ -206,7 +204,7 @@ fn applySetenv(rule: *const common.Rule, values: *const [common.max_setenv]?[*:0
                 if (!setEnvZ(name.ptr, value_z.ptr, saved_errno)) return false;
             },
             .copy, .copy_from => if (values[i]) |value| {
-                if (!setEnvZ(name.ptr, value, saved_errno)) return false;
+                if (!setEnvZ(name.ptr, value.ptr, saved_errno)) return false;
             } else if (!unsetEnvZ(name.ptr, saved_errno)) return false,
             .remove => if (!unsetEnvZ(name.ptr, saved_errno)) return false,
         }
@@ -215,19 +213,19 @@ fn applySetenv(rule: *const common.Rule, values: *const [common.max_setenv]?[*:0
 }
 
 fn secureEnv(rule: *const common.Rule, context: *const common.Context, env: *const std.process.Environ.Map) bool {
-    var keep: [common.max_env_keep]?[*:0]u8 = @splat(null);
-    var term: ?[*:0]u8 = null;
-    var setenv_values: [common.max_setenv]?[*:0]u8 = @splat(null);
+    const allocator = std.heap.c_allocator;
+    var keep: [common.max_env_keep]?[:0]u8 = @splat(null);
+    var term: ?[:0]u8 = null;
+    var setenv_values: [common.max_setenv]?[:0]u8 = @splat(null);
     var saved_errno: c_int = 0;
     var ok = false;
     defer {
-        for (&keep) |value| if (value) |p| c.free(p);
-        for (&setenv_values) |value| if (value) |p| c.free(p);
-        if (term) |p| c.free(p);
+        for (&keep) |value| if (value) |s| allocator.free(s);
+        for (&setenv_values) |value| if (value) |s| allocator.free(s);
+        if (term) |s| allocator.free(s);
         if (!ok and saved_errno != 0) std.c._errno().* = saved_errno;
     }
 
-    const allocator = std.heap.c_allocator;
     for (rule.keepenv[0..rule.keepenv_count], 0..) |item, i| {
         const name = dupeZ(item.?, &saved_errno) orelse return false;
         defer allocator.free(name);
@@ -250,11 +248,11 @@ fn secureEnv(rule: *const common.Rule, context: *const common.Context, env: *con
         return false;
     }
     if (!setEnvZ("PATH", common.safe_path, &saved_errno)) return false;
-    if (term) |value| if (!setEnvZ("TERM", value, &saved_errno)) return false;
+    if (term) |value| if (!setEnvZ("TERM", value.ptr, &saved_errno)) return false;
     for (rule.keepenv[0..rule.keepenv_count], 0..) |item, i| if (keep[i]) |value| {
         const name = dupeZ(item.?, &saved_errno) orelse return false;
         defer allocator.free(name);
-        if (!setEnvZ(name.ptr, value, &saved_errno)) return false;
+        if (!setEnvZ(name.ptr, value.ptr, &saved_errno)) return false;
     };
     if (!applyPamEnv(env, &saved_errno)) return false;
 
@@ -327,12 +325,6 @@ fn hashFd(fd: c_int) ![32]u8 {
     return digest;
 }
 
-fn digestEqual(a: [32]u8, b: [32]u8) bool {
-    var difference: u8 = 0;
-    for (a, b) |x, y| difference |= x ^ y;
-    return difference == 0;
-}
-
 fn isScriptFd(fd: c_int) !bool {
     var magic: [2]u8 = undefined;
     if (c.lseek(fd, 0, c.SEEK_SET) == -1) return error.SeekFailed;
@@ -353,7 +345,7 @@ fn verifyDigestFd(fd: c_int, expected: [32]u8, policy: DigestPolicy) !void {
     }
     if (try isScriptFd(fd)) return error.ScriptUnsupported;
     const actual = try hashFd(fd);
-    if (!digestEqual(actual, expected)) return error.DigestMismatch;
+    if (!std.crypto.timing_safe.eql([32]u8, actual, expected)) return error.DigestMismatch;
 }
 
 fn openDigestCommand(command: [*:0]const u8, expected: [32]u8) !c_int {
@@ -423,11 +415,11 @@ test "trusted path traversal rejects symlinks and writable directories" {
 fn openTrustedDirectory(command: [*:0]const u8) !c_int {
     const path = std.mem.span(command);
     if (path.len == 0 or path[0] != '/') return error.NotAbsolutePath;
-    const slash = std.mem.lastIndexOfScalar(u8, path, '/') orelse return error.NotAbsolutePath;
+    const dir_path, _ = std.mem.cutScalarLast(u8, path, '/') orelse return error.NotAbsolutePath;
     var dir = std.posix.openat(std.posix.AT.FDCWD, "/", .{ .DIRECTORY = true, .CLOEXEC = true, .NOFOLLOW = true }, 0) catch return error.OpenFailed;
     errdefer _ = c.close(dir);
     try validateTrustedDirectory(dir, 0);
-    var components = std.mem.tokenizeScalar(u8, path[0..slash], '/');
+    var components = std.mem.tokenizeScalar(u8, dir_path, '/');
     while (components.next()) |component| {
         const next = try openTrustedChildDirectory(dir, component, 0);
         _ = c.close(dir);
@@ -440,9 +432,7 @@ fn openTrustedCommand(command: [*:0]const u8) !c_int {
     if (builtin.target.os.tag != .linux) return error.DescriptorExecutionUnsupported;
     const dir = try openTrustedDirectory(command);
     defer _ = c.close(dir);
-    const path = std.mem.span(command);
-    const slash = std.mem.lastIndexOfScalar(u8, path, '/').?;
-    const name = path[slash + 1 ..];
+    const name = std.mem.cutScalarLast(u8, std.mem.span(command), '/').?[1];
     if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return error.UnsafePath;
     return openTrustedFile(dir, name, 0);
 }
@@ -696,8 +686,7 @@ fn shouldLogSuccess(rule: *const common.Rule) bool {
 }
 
 fn loginArgv0(allocator: std.mem.Allocator, path: []const u8) ![:0]u8 {
-    const slash = std.mem.lastIndexOfScalar(u8, path, '/');
-    const base = if (slash) |index| path[index + 1 ..] else path;
+    const base = if (std.mem.cutScalarLast(u8, path, '/')) |parts| parts[1] else path;
     return allocator.printSentinel("-{s}", .{base}, 0);
 }
 
@@ -1042,10 +1031,10 @@ test "setenv is a final overlay over defaults and keepenv using caller snapshot"
     rule.setenv[4] = .{ .name = @constCast("ELEV_TEST_ABSENT"), .action = .copy_from, .value = @constCast("ELEV_TEST_MISSING") };
     rule.setenv_count = 5;
 
-    var values: [common.max_setenv]?[*:0]u8 = @splat(null);
-    values[1] = c.strdup("copied");
-    values[3] = c.strdup("from-source");
-    defer for (&values) |value| if (value) |p| c.free(p);
+    var values: [common.max_setenv]?[:0]u8 = @splat(null);
+    values[1] = try std.heap.c_allocator.dupeSentinel(u8, "copied", 0);
+    values[3] = try std.heap.c_allocator.dupeSentinel(u8, "from-source", 0);
+    defer for (&values) |value| if (value) |s| std.heap.c_allocator.free(s);
 
     const names = [_][*:0]const u8{ "ELEV_TEST_LITERAL", "ELEV_TEST_COPY", "ELEV_TEST_GONE", "ELEV_TEST_FROM", "ELEV_TEST_ABSENT" };
     defer for (names) |name| {
@@ -1071,14 +1060,14 @@ test "an unsafe inherited value is dropped as if the variable were unset" {
     const name: [*:0]const u8 = "ELEV_TEST_INHERITED";
     defer _ = c.unsetenv(name);
     if (c.setenv(name, "../../tmp/evil", 1) != 0) return error.TestUnexpectedResult;
-    var slot: ?[*:0]u8 = null;
+    var slot: ?[:0]u8 = null;
     var saved_errno: c_int = 0;
     try std.testing.expect(saveEnv(name, &slot, .inherited, &saved_errno));
     try std.testing.expect(slot == null);
     try std.testing.expect(saveEnv(name, &slot, .requested, &saved_errno));
     const copied = slot orelse return error.TestUnexpectedResult;
-    defer c.free(copied);
-    try std.testing.expectEqualStrings("../../tmp/evil", std.mem.span(copied));
+    defer std.heap.c_allocator.free(copied);
+    try std.testing.expectEqualStrings("../../tmp/evil", copied);
 }
 
 test "isolation applies when running as another unprivileged account" {

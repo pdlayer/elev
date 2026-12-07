@@ -161,8 +161,8 @@ fn parseRuleLineDiagnostic(allocator: std.mem.Allocator, line: []const u8, diag:
     while (tokens.next() catch return fail(diag, error.UnterminatedToken, null)) |token| {
         if (std.mem.eql(u8, token, "persist")) {
             persist = common.default_persist_seconds;
-        } else if (std.mem.startsWith(u8, token, "persist=")) {
-            persist = parseDuration(token[8..]) catch return fail(diag, error.InvalidDuration, token[8..]);
+        } else if (std.mem.cutPrefix(u8, token, "persist=")) |raw| {
+            persist = parseDuration(raw) catch return fail(diag, error.InvalidDuration, raw);
         } else if (std.mem.eql(u8, token, "nopass")) {
             nopass = true;
         } else if (std.mem.eql(u8, token, "nolog")) {
@@ -171,8 +171,8 @@ fn parseRuleLineDiagnostic(allocator: std.mem.Allocator, line: []const u8, diag:
             safeowner = true;
         } else if (std.mem.eql(u8, token, "pty")) {
             use_pty = true;
-        } else if (std.mem.startsWith(u8, token, "umask=")) {
-            umask_value = parseUmask(token[6..]) catch return fail(diag, error.InvalidUmask, token[6..]);
+        } else if (std.mem.cutPrefix(u8, token, "umask=")) |raw| {
+            umask_value = parseUmask(raw) catch return fail(diag, error.InvalidUmask, raw);
         } else if (std.mem.eql(u8, token, "keepenv")) {
             const list = (tokens.next() catch return fail(diag, error.UnterminatedKeepenv, null)) orelse
                 return fail(diag, error.InvalidKeepenv, null);
@@ -200,21 +200,25 @@ fn parseRuleLineDiagnostic(allocator: std.mem.Allocator, line: []const u8, diag:
                 var action: common.SetenvAction = .copy;
                 var name = entry;
                 var value: ?[]const u8 = null;
-                if (entry[0] == '-') {
+                if (std.mem.cutPrefix(u8, entry, "-")) |rest| {
                     action = .remove;
-                    name = entry[1..];
-                } else if (std.mem.indexOfScalar(u8, entry, '=')) |eq| {
-                    name = entry[0..eq];
-                    value = entry[eq + 1 ..];
-                    action = if (value.?.len != 0 and value.?[0] == '$') .copy_from else .literal;
+                    name = rest;
+                } else if (std.mem.cutScalar(u8, entry, '=')) |parts| {
+                    name = parts[0];
+                    if (std.mem.cutPrefix(u8, parts[1], "$")) |source| {
+                        action = .copy_from;
+                        value = source;
+                    } else {
+                        action = .literal;
+                        value = parts[1];
+                    }
                 }
                 if (name.len > util.max_env_name_len) return fail(diag, error.EnvNameTooLong, name);
                 if (!util.validEnvName(name)) return fail(diag, error.InvalidSetenv, name);
                 if (action == .copy_from) {
-                    const source = value.?[1..];
+                    const source = value.?;
                     if (source.len > util.max_env_name_len) return fail(diag, error.EnvNameTooLong, source);
                     if (!util.validEnvName(source)) return fail(diag, error.InvalidSetenv, source);
-                    value = source;
                 }
                 const owned_name = try allocator.dupe(u8, name);
                 errdefer allocator.free(owned_name);
@@ -399,14 +403,10 @@ fn openSecureConfig(allocator: std.mem.Allocator, path: []const u8) ConfigError!
 }
 
 fn parseDigest(value: []const u8) ParseError![32]u8 {
-    const prefix = "sha256:";
-    if (!std.mem.startsWith(u8, value, prefix)) return error.UnsupportedDigestAlgorithm;
-    const hex = value[prefix.len..];
+    const hex = std.mem.cutPrefix(u8, value, "sha256:") orelse return error.UnsupportedDigestAlgorithm;
     if (hex.len != 64) return error.InvalidDigest;
     var result: [32]u8 = undefined;
-    for (0..32) |i| {
-        result[i] = std.fmt.parseInt(u8, hex[i * 2 .. i * 2 + 2], 16) catch return error.InvalidDigest;
-    }
+    _ = std.fmt.hexToBytes(&result, hex) catch return error.InvalidDigest;
     return result;
 }
 

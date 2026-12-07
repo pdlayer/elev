@@ -254,7 +254,7 @@ pub const audit = struct {
             return;
         }
         // Split long messages into numbered parts, keeping the head and tail.
-        const parts = (message.len + chunk_size - 1) / chunk_size;
+        const parts = std.math.divCeil(usize, message.len, chunk_size) catch unreachable;
         for (0..parts) |index| {
             if (parts > max_parts and index >= max_parts - 1 and index != parts - 1) {
                 if (index == max_parts - 1) {
@@ -287,8 +287,8 @@ pub const audit = struct {
         const fd = std.posix.openat(std.posix.AT.FDCWD, "/dev/tty", .{ .CLOEXEC = true }, 0) catch return null;
         defer _ = c.close(fd);
         const raw = c.ttyname(fd) orelse return null;
-        var name = std.mem.span(raw);
-        if (std.mem.startsWith(u8, name, "/dev/")) name = name["/dev/".len..];
+        const full = std.mem.span(raw);
+        const name = std.mem.cutPrefix(u8, full, "/dev/") orelse full;
         if (name.len == 0 or name.len >= buf.len) return null;
         @memcpy(buf[0..name.len], name);
         return buf[0..name.len];
@@ -494,13 +494,13 @@ pub const Context = struct {
         const target_z = try allocator.dupeSentinel(u8, target_user, 0);
         defer allocator.free(target_z);
         const target = lookupUserZ(target_z) orelse return error.UnknownTargetUser;
-        result.target_uid = target.*.pw_uid;
-        result.target_gid = target.*.pw_gid;
-        result.target_name = try allocator.dupeSentinel(u8, std.mem.span(target.*.pw_name), 0);
+        result.target_uid = target.pw_uid;
+        result.target_gid = target.pw_gid;
+        result.target_name = try allocator.dupeSentinel(u8, std.mem.span(target.pw_name), 0);
         errdefer allocator.free(result.target_name);
-        result.target_home = try allocator.dupe(u8, if (target.*.pw_dir) |p| std.mem.span(p) else "/");
+        result.target_home = try allocator.dupe(u8, if (target.pw_dir) |p| std.mem.span(p) else "/");
         errdefer allocator.free(result.target_home);
-        result.target_shell = try allocator.dupe(u8, if (target.*.pw_shell) |p| std.mem.span(p) else "/bin/sh");
+        result.target_shell = try allocator.dupe(u8, if (target.pw_shell) |p| std.mem.span(p) else "/bin/sh");
         errdefer allocator.free(result.target_shell);
 
         const shell = [_][]const u8{if (result.target_shell.len != 0) result.target_shell else "/bin/sh"};

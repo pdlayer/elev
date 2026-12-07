@@ -74,7 +74,7 @@ pub fn main(init: std.process.Init) !void {
                 try printBanner(init.io, std.Io.File.stdout());
                 return;
             },
-            error.OutOfMemory => try writeAll(init.io, stderr, "elev: calloc\n"),
+            error.OutOfMemory => try writeAll(init.io, stderr, "elev: out of memory\n"),
         }
         try printSynopsis(init.io, stderr);
         try writeAll(init.io, stderr, "Try 'elev --help' for more information.\n");
@@ -87,7 +87,7 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(1);
     };
     const current_user = allocator.dupe(u8, std.mem.span(current.*.pw_name)) catch {
-        try writeAll(init.io, std.Io.File.stderr(), "elev: calloc\n");
+        try writeAll(init.io, std.Io.File.stderr(), "elev: out of memory\n");
         std.process.exit(1);
     };
     defer allocator.free(current_user);
@@ -115,7 +115,7 @@ pub fn main(init: std.process.Init) !void {
                 try writeAll(init.io, stderr, options.target_user);
                 try writeAll(init.io, stderr, "\n");
             },
-            error.OutOfMemory => try writeAll(init.io, stderr, "elev: calloc\n"),
+            error.OutOfMemory => try writeAll(init.io, stderr, "elev: out of memory\n"),
         }
         std.process.exit(1);
     };
@@ -157,7 +157,7 @@ pub fn main(init: std.process.Init) !void {
     const rule_detail = std.mem.print(&rule_buf, "rule {d}", .{match.line}) catch "rule";
 
     const scope_data = pam.serializeCacheScope(allocator, &context) catch {
-        try writeAll(init.io, std.Io.File.stderr(), "elev: calloc\n");
+        try writeAll(init.io, std.Io.File.stderr(), "elev: out of memory\n");
         std.process.exit(1);
     };
     defer allocator.free(scope_data);
@@ -188,7 +188,7 @@ pub fn main(init: std.process.Init) !void {
             error.PipeFailed => try writeAll(init.io, std.Io.File.stderr(), "elev: pipe\n"),
             error.ForkFailed => try writeAll(init.io, std.Io.File.stderr(), "elev: fork\n"),
             error.PtyFailed => try writeAll(init.io, std.Io.File.stderr(), "elev: pty\n"),
-            error.OutOfMemory => try writeAll(init.io, std.Io.File.stderr(), "elev: calloc\n"),
+            error.OutOfMemory => try writeAll(init.io, std.Io.File.stderr(), "elev: out of memory\n"),
         }
         std.process.exit(1);
     };

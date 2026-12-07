@@ -19,15 +19,15 @@ fn hasPromptTerminal() bool {
     return true;
 }
 
-fn controllingTtyPath(buf: [*c]u8, len: usize) bool {
-    const fd = std.posix.openat(std.posix.AT.FDCWD, "/dev/tty", .{ .CLOEXEC = true }, 0) catch return false;
+fn controllingTtyPath(buf: []u8) ?[:0]const u8 {
+    const fd = std.posix.openat(std.posix.AT.FDCWD, "/dev/tty", .{ .CLOEXEC = true }, 0) catch return null;
     defer _ = c.close(fd);
-    const value = c.ttyname(fd) orelse return false;
+    const value = c.ttyname(fd) orelse return null;
     const name = std.mem.span(value);
-    if (name.len >= len) return false;
+    if (name.len >= buf.len) return null;
     @memcpy(buf[0..name.len], name);
     buf[name.len] = 0;
-    return true;
+    return buf[0..name.len :0];
 }
 
 fn restoreTerminal(fd: c_int, old: *const std.posix.termios, changed: bool) void {
@@ -132,13 +132,7 @@ fn readLine(echo: bool, prompt: ?[*:0]const u8) ?OwnedLine {
 }
 
 fn hexHash(value: u64, out: *[17]u8) [:0]const u8 {
-    const digits = "0123456789abcdef";
-    for (0..16) |i| {
-        const shift: u6 = @intCast((15 - i) * 4);
-        out[i] = digits[@as(usize, @intCast((value >> shift) & 0xf))];
-    }
-    out[16] = 0;
-    return out[0..16 :0];
+    return std.mem.printSentinel(out, "{x:0>16}", .{value}, 0) catch unreachable;
 }
 
 fn userHash(user: []const u8, out: *[17]u8) [:0]const u8 {
@@ -159,8 +153,8 @@ fn sessionStartTime(sid: c.pid_t) u64 {
     if (count <= 0) return 0;
     const text = buf[0..@intCast(count)];
     // Field counting starts after the last ')' because comm may contain spaces or ')'.
-    const close = std.mem.lastIndexOfScalar(u8, text, ')') orelse return 0;
-    var it = std.mem.tokenizeAny(u8, text[close + 1 ..], " \t\n");
+    const rest = (std.mem.cutScalarLast(u8, text, ')') orelse return 0)[1];
+    var it = std.mem.tokenizeAny(u8, rest, " \t\n");
     var column: usize = 3;
     while (it.next()) |value| : (column += 1) {
         if (column == 22) return std.fmt.parseInt(u64, value, 10) catch 0;
@@ -559,9 +553,8 @@ pub fn authenticate(
     errdefer client.deinit();
     client.setItem(.{ .ruser = user_z }) catch return error.AuthenticationFailed;
     var tty: [c.PATH_MAX]u8 = undefined;
-    if (controllingTtyPath(&tty, tty.len)) {
-        const tty_len = std.mem.indexOfScalar(u8, &tty, 0) orelse return error.AuthenticationFailed;
-        client.setItem(.{ .tty = tty[0..tty_len :0] }) catch return error.AuthenticationFailed;
+    if (controllingTtyPath(&tty)) |tty_z| {
+        client.setItem(.{ .tty = tty_z }) catch return error.AuthenticationFailed;
     }
     var flow = AuthFlow{ .client = &client, .app = app, .user = user_z.ptr, .target = target_z, .key = key_z.ptr, .data = data, .persist = persistenceForRule(nopass, persist) };
     if (nopass or flow.persistValid()) {
