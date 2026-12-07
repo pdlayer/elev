@@ -1,8 +1,29 @@
 const std = @import("std");
+const build_options = @import("build_options");
 const auth = @import("auth.zig");
 
 const c = auth.c;
 const Error = auth.Error;
+
+const YescryptLocal = extern struct {
+    base: ?*anyopaque = null,
+    aligned: ?*anyopaque = null,
+    base_size: usize = 0,
+    aligned_size: usize = 0,
+};
+
+extern "c" fn yescrypt_init_local(local: *YescryptLocal) c_int;
+extern "c" fn yescrypt_free_local(local: *YescryptLocal) c_int;
+extern "c" fn yescrypt_r(
+    shared: ?*const anyopaque,
+    local: *YescryptLocal,
+    passwd: [*]const u8,
+    passwdlen: usize,
+    setting: [*:0]const u8,
+    key: ?*const anyopaque,
+    buf: [*]u8,
+    buflen: usize,
+) ?[*:0]u8;
 
 pub const Session = struct {
     allocator: std.mem.Allocator,
@@ -40,8 +61,23 @@ fn constantTimeEql(a: []const u8, b: []const u8) bool {
     return diff == 0;
 }
 
+fn verifyYescryptHash(password: [:0]const u8, expected_hash: [:0]const u8) bool {
+    var local: YescryptLocal = .{};
+    if (yescrypt_init_local(&local) != 0) return false;
+    defer _ = yescrypt_free_local(&local);
+    var out: [256]u8 = undefined;
+    defer std.crypto.secureZero(u8, &out);
+    const computed_raw = yescrypt_r(null, &local, password.ptr, password.len, expected_hash.ptr, null, &out, out.len) orelse return false;
+    return constantTimeEql(std.mem.span(computed_raw), expected_hash);
+}
+
 fn verifyPasswordHash(password: [:0]const u8, expected_hash: [:0]const u8) bool {
     if (!isUsablePasswordHash(expected_hash)) return false;
+    if (build_options.bundled_yescrypt and
+        (std.mem.startsWith(u8, expected_hash, "$y$") or std.mem.startsWith(u8, expected_hash, "$7$")))
+    {
+        return verifyYescryptHash(password, expected_hash);
+    }
     var data: c.struct_crypt_data = std.mem.zeroes(c.struct_crypt_data);
     defer std.crypto.secureZero(u8, std.mem.asBytes(&data));
     const computed_raw = c.crypt_r(password.ptr, expected_hash.ptr, &data) orelse return false;
@@ -179,4 +215,19 @@ test "shadow verifies SHA-512 password hashes with crypt_r" {
     try std.testing.expect(!verifyPasswordHash("wrong", hash_z));
     try std.testing.expect(!verifyPasswordHash("hunter2", "!locked"));
     try std.testing.expect(!verifyPasswordHash("hunter2", ""));
+}
+
+test "shadow verifies yescrypt ($y$) password hashes" {
+    if (!build_options.bundled_yescrypt) return;
+    var local: YescryptLocal = .{};
+    try std.testing.expectEqual(@as(c_int, 0), yescrypt_init_local(&local));
+    defer _ = yescrypt_free_local(&local);
+    var out: [256]u8 = undefined;
+    const hash_raw = yescrypt_r(null, &local, "hunter2", "hunter2".len, "$y$j9T$elevtestsalt$", null, &out, out.len) orelse return error.TestUnexpectedResult;
+    const hash_z = try std.testing.allocator.dupeSentinel(u8, std.mem.span(hash_raw), 0);
+    defer std.testing.allocator.free(hash_z);
+
+    try std.testing.expect(std.mem.startsWith(u8, hash_z, "$y$"));
+    try std.testing.expect(verifyPasswordHash("hunter2", hash_z));
+    try std.testing.expect(!verifyPasswordHash("wrong", hash_z));
 }

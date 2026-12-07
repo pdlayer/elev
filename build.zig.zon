@@ -1,6 +1,6 @@
 .{
     .name = .elev,
-    .version = "2.0.2",
+    .version = "2.1.0",
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .translate_c = .{
@@ -10,6 +10,11 @@
         .zig_pam = .{
             .url = "git+https://github.com/ashametrine/zig-pam#28bdbc14413475c2fad0447685efe2b466b553e2",
             .hash = "zig_pam-0.2.1--cHVhn1gAADO09jEZGlPv4IdJdLlu6OCbQBwHteSzzZU",
+            .lazy = true,
+        },
+        .yescrypt = .{
+            .url = "git+https://github.com/openwall/yescrypt#0731cce8fdd1636f0bd6b7ce742e0d2a2154c6e0",
+            .hash = "N-V-__8AAK5AAwCrnmSGEZJLM5hUWGQoHjiWP2wzeUfS63jF",
             .lazy = true,
         },
     },
