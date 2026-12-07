@@ -37,7 +37,7 @@ jobs:
           TAG="${GITHUB_REF_NAME}"
           NAME="elev-${TAG}-${{ matrix.target }}-shadow"
           mkdir -p "dist/${NAME}"
-          cp zig-out/bin/elev elev.1 elev.5 elev.7 elev.bash elev.zsh elev.fish LICENSE README.md "dist/${NAME}/"
+          cp zig-out/bin/elev elev.1 elev.5 elev.7 elev.bash elev.zsh elev.fish LICENSE LICENSE.yescrypt README.md "dist/${NAME}/"
           tar -C dist -czf "${NAME}.tar.gz" "${NAME}"
 
       - uses: actions/upload-artifact@v4

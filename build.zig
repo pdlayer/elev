@@ -81,7 +81,12 @@ fn createElevModule(
         mod.addCSourceFiles(.{
             .root = yc.path("."),
             .files = &.{ "yescrypt-opt.c", "yescrypt-common.c", "sha256.c", "insecure_memzero.c" },
-            .flags = &.{"-O2"},
+            .flags = &.{
+                "-O2",
+                "-fstack-protector-strong",
+                "-fstack-clash-protection",
+                "-ftrivial-auto-var-init=zero",
+            },
         });
     }
     if (auth_backend == .shadow and target.result.os.tag == .linux and target.result.abi.isGnu()) {

@@ -49,9 +49,18 @@ jobs:
       - name: Run unit tests (shadow, x86_64-linux-musl)
         run: zig build test -Dauth=shadow -Dtarget=x86_64-linux-musl
 
+      - name: Run unit tests (shadow, aarch64-linux-musl via QEMU)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-user-static
+          zig build test-bin -Dauth=shadow -Dtarget=aarch64-linux-musl
+          qemu-aarch64-static ./zig-out/bin/elev-test
+
       - name: Build static ReleaseSafe binaries (shadow, x86_64 + aarch64)
         run: |
           zig build -Dauth=shadow -Dtarget=aarch64-linux-musl -Doptimize=ReleaseSafe
+          file ./zig-out/bin/elev | grep -qi static
+          qemu-aarch64-static ./zig-out/bin/elev --version
           zig build -Dauth=shadow -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSafe
 
       - name: Verify static binary and smoke test
