@@ -76,13 +76,12 @@ refuses exactly that command. A
 rule with
 .B denycmd
 refuses everything except that command; this is the double negation described in
-.BR "elev (5)".
+.BR elev (5).
 .PP
 Be conservative with
 .BR "*" .
 .B "as *"
-allows running as every user, including root, and
-.B user
+allows running as every user, including root, and a subject of
 .B *
 applies the rule to everyone. Both are occasionally useful for a final
 catch-all, but they are easy to leave broader than intended.
@@ -174,7 +173,7 @@ must also be root-owned and not writable by group or others; otherwise
 .B elev
 refuses to use the policy.
 .PP
-Review
+When built with PAM, review
 .I /etc/pam.d/elev
 for the local platform. A default profile is installed, but systems with a
 different PAM layout may need local adjustments.
@@ -204,4 +203,6 @@ To forget every cached authentication for the invoking user, run
 .BR elev (1),
 .BR elev (5),
 .BR bwrap (1),
+.BR auth_userokay (3),
+.BR shadow (5),
 .BR pam (8)

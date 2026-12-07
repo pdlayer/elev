@@ -14,8 +14,8 @@ or
 are ignored.
 .PP
 Rules are read from top to bottom and the
-.B last matching rule wins
-\&. This lets an administrator start with a broad permission and then add narrow
+.BR "last matching rule wins" .
+This lets an administrator start with a broad permission and then add narrow
 exceptions, or start with a broad denial and open specific holes.
 .PP
 A malformed line rejects the whole file. This is deliberate: a policy that
@@ -43,24 +43,30 @@ A file that fails these checks is reported as insecure and is not parsed.
 The general form of a rule is:
 .PP
 .RS 4
-[\fBpermit\fR|\fBdeny\fR] [\fIoption\fR ...] \fIuser\fR \fBas\fR \fItarget\fR
-[\fBcmd\fR \fIcommand\fR [\fIargument\fR ...] [\fBdigest\fR \fBsha256:\fR\fIhex\fR]]
+{\fBpermit\fR | \fBdeny\fR} [\fIoption\fR ...] \fIuser\fR \fBas\fR \fItarget\fR
+[\fBcmd\fR \fIcommand\fR [\fIargument\fR ...] [\fBdigest\fR \fBsha256:\fR\fIhex\fR] | \fBdenycmd\fR \fIcommand\fR]
 .RE
 .PP
-Everything is separated by whitespace. Options may appear before the
-.B as
-clause, and
+Everything is separated by whitespace. Options must appear right after
+.B permit
+or
+.B deny
+(before
+.IR user ),
+and
 .B cmd
 or
 .B denycmd
-may appear after it:
+may appear after the
+.B as
+clause:
 .PP
 .RS 4
 permit nopass :wheel as root cmd /usr/bin/id
 .br
 deny alice as root cmd /usr/bin/rm
 .br
-permit bob as root safeowner cmd /usr/local/bin/deploy ... persist=10m
+permit safeowner persist=10m bob as root cmd /usr/local/bin/deploy ...
 .RE
 .SS Rule types
 .TP
@@ -151,7 +157,7 @@ rules neither create nor renew one.
 .TP
 .BI keepenv " {" vars "}"
 Copy the named variables from the caller's environment into the command's
-environment. Names are separated by commas; for example
+environment. Names are separated by commas or whitespace; for example
 .BR "keepenv {TERM,EDITOR}" .
 Every valid environment name is accepted, including names that affect loaders,
 interpreters, path lookup, or language runtimes. Values are copied with a size
@@ -164,7 +170,7 @@ and locale values described in
 .BR elev (1).
 .TP
 .BI setenv " {" assignments "}"
-Apply a final environment overlay after the defaults, PAM, and
+Apply a final environment overlay after the defaults, PAM (if used), and
 .BR keepenv .
 The block accepts:
 .RS
@@ -428,4 +434,6 @@ permit nopass nolog :wheel as root cmd /usr/bin/id
 .SH SEE ALSO
 .BR elev (1),
 .BR elev (7),
+.BR auth_userokay (3),
+.BR shadow (5),
 .BR pam (8)
