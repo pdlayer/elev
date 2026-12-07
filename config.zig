@@ -788,7 +788,10 @@ test "digest parses only trailing sha256 values" {
     try std.testing.expectEqual(@as(u8, 0x01), rule.digest.?[0]);
     try std.testing.expectEqual(@as(u8, 0xef), rule.digest.?[31]);
     try std.testing.expectError(error.DigestWithoutCommand, parseRuleLine(allocator, "permit root as root digest sha256:" ++ hex));
+    try std.testing.expectError(error.InvalidDigest, parseRuleLine(allocator, "permit root as root cmd /usr/bin/id digest sha256:"));
     try std.testing.expectError(error.InvalidDigest, parseRuleLine(allocator, "permit root as root cmd /usr/bin/id digest sha256:00"));
+    try std.testing.expectError(error.InvalidDigest, parseRuleLine(allocator, "permit root as root cmd /usr/bin/id digest sha256:" ++ hex ++ "00"));
+    try std.testing.expectError(error.InvalidDigest, parseRuleLine(allocator, "permit root as root cmd /usr/bin/id digest sha256:g" ++ hex[1..]));
     try std.testing.expectError(error.UnsupportedDigestAlgorithm, parseRuleLine(allocator, "permit root as root cmd /usr/bin/id digest sha512:" ++ hex));
 }
 
