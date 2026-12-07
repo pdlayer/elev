@@ -610,7 +610,7 @@ fn runChild(context: *const common.Context, rule: *const common.Rule, env: *cons
         exec_script = verified.script;
         break :blk verified.fd;
     } else -1;
-    if (c.initgroups(target_name, context.target_gid) != 0) childFail(fds, std.c._errno().*, "initgroups");
+    if (c.initgroups(target_name, @bitCast(context.target_gid)) != 0) childFail(fds, std.c._errno().*, "initgroups");
     if (c.setgid(context.target_gid) != 0) childFail(fds, std.c._errno().*, "setgid");
     if (c.setuid(context.target_uid) != 0) childFail(fds, std.c._errno().*, "setuid");
     _ = c.umask(@intCast(effectiveUmask(rule.umask)));
