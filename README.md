@@ -1,6 +1,6 @@
 # elev
 
-elev runs a command as another user, usually root. An administrator writes a short policy saying who may run what and as whom, and elev checks the password through PAM when a rule asks for it.
+elev runs a command as another user, usually root. An administrator writes a short policy saying who may run what and as whom, and elev checks the password through PAM, OpenBSD BSD Auth (`auth_userokay`), or `/etc/shadow` when a rule asks for it.
 
 ```
 $ elev id
@@ -21,16 +21,18 @@ elev is not a sandbox. Once a rule allows a program, that program has the full p
 
 ## Install
 
-You need Zig 0.17.1 or newer, PAM with its headers, and make.
+You need Zig 0.17.1 or newer, make, and (for the default PAM backend on Linux/FreeBSD/macOS) PAM headers. On OpenBSD `bsdauth` (`auth_userokay`) is selected automatically; on Linux systems without PAM, build with `AUTH=shadow`.
 
 ```
 git clone https://github.com/pdlayer/elev
 cd elev
-make
+make            # or: make AUTH=shadow
 sudo make install
 ```
 
-This installs `elev` setuid root into `/usr/local/bin`, the man pages, completions for bash, zsh and fish, and a PAM profile at `/etc/pam.d/elev` (an existing one is left alone). Use `PREFIX=...` to install somewhere else and `sudo make uninstall` to remove it; uninstall leaves `/etc/pam.d/elev` in place if you have edited it. BSD make picks up `BSDmakefile` automatically.
+This installs `elev` setuid root into `/usr/local/bin`, the man pages, completions for bash, zsh and fish, and (when using PAM) a PAM profile at `/etc/pam.d/elev` (an existing one is left alone). Use `PREFIX=...` to install somewhere else and `sudo make uninstall` to remove it; uninstall leaves `/etc/pam.d/elev` in place if you have edited it. BSD make picks up `BSDmakefile` automatically.
+
+Static Linux binaries built with the `shadow` backend (`x86_64-linux-musl` and `aarch64-linux-musl`, no PAM dependency) are also published on GitHub Releases.
 
 The PAM profile includes `system-auth` (Arch, Fedora and similar). On systems that only have `common-auth` (Debian, Ubuntu) `make install` installs `elev.pam.debian` instead, and BSD make installs `elev.pam.bsd` (`include system`). The layout is detected under `$(DESTDIR)$(PAMDIR)`, so a staged install into an empty `DESTDIR` gets `elev.pam`; set `PAM_PROFILE=elev.pam.debian` (or `elev.pam.bsd`) to choose explicitly. For any other layout, adjust `/etc/pam.d/elev`.
 

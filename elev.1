@@ -25,18 +25,31 @@ An administrator writes that policy; see
 .PP
 When the policy requires authentication,
 .B elev
-asks for the invoking user's password through PAM. A successful authentication
-can be reused for a short time if the matching rule enables
+verifies the invoking user's password through the compiled authentication
+backend: PAM by default on Linux, FreeBSD, NetBSD, and macOS;
+.BR auth_userokay (3)
+(BSD Auth) by default on OpenBSD; or
+.IR /etc/shadow
+with
+.BR crypt_r (3)
+when built with
+.BR \-Dauth=shadow .
+A successful authentication can be reused for a short time if the matching rule
+enables
 .BR persist .
 The prompt is written to and read from the controlling terminal. Without one,
 a rule that needs a password fails with
 .BR "a terminal is required to authenticate" ;
-PAM modules that do not prompt still work.
+with PAM, modules that do not prompt still work.
 .PP
-The PAM account check is made for the invoking user. Credentials and the PAM
-session are then established for the target user, so session modules such as
+With PAM, the account check is made for the invoking user, and credentials and
+the session are established for the target user, so session modules such as
 .B pam_limits
-apply the target's settings to the command.
+apply the target's settings to the command. With the
+.B shadow
+backend, account and password expiration fields in
+.I /etc/shadow
+are enforced and failed attempts incur a 2-second delay.
 .PP
 A command may be given as an absolute path, as a path relative to the current
 directory, or as a bare name. A bare name is looked up in the standard system
@@ -271,13 +284,19 @@ $ elev \-\-check /usr/bin/systemctl restart nginx
 Policy configuration file.
 .TP
 .I /etc/pam.d/elev
-PAM configuration file.
+PAM configuration file (when built with PAM).
+.TP
+.I /etc/shadow
+Shadow password database (when built with
+.BR \-Dauth=shadow ).
 .TP
 .I /var/run/elev/
 Directory holding cached authentication timestamps.
 .SH SEE ALSO
 .BR elev (5),
 .BR elev (7),
+.BR auth_userokay (3),
+.BR shadow (5),
 .BR pam (8)
 .SH AUTHORS
 .B elev
