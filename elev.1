@@ -52,7 +52,9 @@ apply the target's settings to the command. With the
 .B shadow
 backend, account and password expiration fields in
 .I /etc/shadow
-are enforced and failed attempts incur a 2-second delay.
+are enforced and failed attempts incur a 2-second delay. Password checks are
+serialized per invoking user across all terminals, and an attempt that follows
+a failed or interrupted one waits out the rest of that delay.
 .PP
 A command may be given as an absolute path, as a path relative to the current
 directory, or as a bare name. A bare name is looked up in the standard system

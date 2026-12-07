@@ -103,9 +103,12 @@ group or others, and require every directory on its path to be root-owned and
 not writable by group or others. Symbolic links on the path are rejected. This
 protects against a user replacing the program, but it does not pin the exact
 contents: a legitimate root-owned update is accepted. On platforms without
-descriptor execution, scripts and
+descriptor execution (everything except Linux), scripts,
 .B safeowner
-rules are refused.
+rules and
+.B digest
+rules are refused; other commands are started by path after their identity is
+checked.
 .TP
 .B pty
 Run the command on its own pseudo-terminal instead of the caller's terminal. The
@@ -231,7 +234,9 @@ to match any user.
 .BI as " target"
 The user the command runs as. Use
 .B *
-to allow any target.
+to allow any target. A target that cannot be resolved to an account is a
+malformed line and rejects the whole file, so remove rules for an account
+before deleting it.
 .TP
 .BI cmd " command [argument ...]"
 Restrict the rule to an absolute command path and, optionally, to its arguments.
@@ -272,14 +277,24 @@ quantifiers. Grouping, alternation, backreferences, lookaround, and substring
 matching are not supported.
 .RE
 .PP
-When a matcher starts with
-.BR / ,
-an argument that contains a
+In a
+.B permit
+rule, when a matcher starts with
+.B /
+or is a glob pattern or a regular expression, an argument that contains a
 .B ..
 component is rejected rather than matched, so a pattern such as
 .B /var/log/app/*
-cannot be satisfied by
-.BR /var/log/app/../../etc/shadow .
+or
+.B \-\-log=/var/log/.+
+cannot be satisfied by a path that climbs out through
+.BR ../../etc/shadow .
+This matters most for regular expressions, where dot and bracket classes do
+match a slash. In a
+.B deny
+rule the matcher is applied as written, so a
+.B ..
+component never takes an argument out of a denial.
 .PP
 A backslash quotes the next character, so
 .B file\e*name

@@ -14,7 +14,8 @@ const Terminal = struct {
     saved: bool = false,
 
     fn save(self: *Terminal, io: std.Io) void {
-        self.fd = std.posix.openat(std.posix.AT.FDCWD, "/dev/tty", .{ .CLOEXEC = true }, 0) catch -1;
+        // Read-write: the pty relay writes the command's output back through this descriptor.
+        self.fd = std.posix.openat(std.posix.AT.FDCWD, "/dev/tty", .{ .ACCMODE = .RDWR, .NOCTTY = true, .CLOEXEC = true }, 0) catch -1;
         if (self.fd == -1 and (std.Io.File.stdin().isTty(io) catch false)) self.fd = c.STDIN_FILENO;
         if (self.fd == -1) return;
         self.state = common.terminalGet(self.fd) catch {
@@ -355,16 +356,44 @@ fn openDigestCommand(command: [*:0]const u8, expected: [32]u8) !c_int {
     return fd;
 }
 
+// Upper bound for the numeric sweep used when the descriptor table cannot be listed.
+const sweep_cap = 1 << 20;
+
+// Closes the descriptors the kernel actually lists, so nothing above RLIMIT_NOFILE is missed.
+fn closeListed(first: i64, last: i64) bool {
+    const dir_fd = std.posix.openat(std.posix.AT.FDCWD, "/proc/self/fd", .{ .DIRECTORY = true, .CLOEXEC = true }, 0) catch return false;
+    const stream = c.fdopendir(dir_fd) orelse {
+        _ = c.close(dir_fd);
+        return false;
+    };
+    defer _ = c.closedir(stream);
+    while (c.readdir(stream)) |entry| {
+        const name = std.mem.span(@as([*:0]const u8, @ptrCast(&entry.*.d_name)));
+        const fd = std.fmt.parseInt(i64, name, 10) catch continue;
+        if (fd < first or fd > last or fd == dir_fd) continue;
+        _ = c.close(@intCast(fd));
+    }
+    return true;
+}
+
 fn closeSpan(first: i64, last: i64) void {
     if (first > last) return;
     if (builtin.target.os.tag == .linux) {
         const rc = std.os.linux.close_range(@intCast(first), @intCast(last), .{ .UNSHARE = false, .CLOEXEC = false });
         if (std.posix.errno(rc) == .SUCCESS) return;
+        // Kernels without close_range(2).
+        if (closeListed(first, last)) return;
     }
-    // Fallback for kernels without close_range(2).
+    // Last resort: sweep to the hard limit, because a caller can lower the soft limit below
+    // descriptors it already holds. A caller that lowered the hard limit too is not covered here.
     const limit = std.posix.getrlimit(.NOFILE) catch null;
     const max: i64 = if (limit) |value|
-        if (value.cur != std.posix.RLIM.INFINITY) @intCast(@min(value.cur, std.math.maxInt(i32))) else 4096
+        if (value.max != std.posix.RLIM.INFINITY)
+            @intCast(@min(value.max, sweep_cap))
+        else if (value.cur != std.posix.RLIM.INFINITY)
+            @intCast(@min(value.cur, sweep_cap))
+        else
+            sweep_cap
     else
         4096;
     var fd = first;
@@ -465,15 +494,22 @@ fn resolveExecFd(rule: *const common.Rule, command: [*:0]const u8) !c_int {
 
 const VerifiedCommand = struct { fd: c_int, script: bool };
 
+// execveat(2) on an already verified descriptor exists only on Linux.
+const descriptor_exec = builtin.target.os.tag == .linux;
+
 // Open the policy-matched command and verify dev/ino hasn't changed since policy evaluation.
 fn openVerifiedCommand(context: *const common.Context, command: [*:0]const u8) !VerifiedCommand {
-    const fd = std.posix.openat(std.posix.AT.FDCWD, std.mem.span(command), .{ .CLOEXEC = true }, 0) catch
+    // This runs before privileges are dropped. Policy evaluation records an identity only for a
+    // regular file, so a missing path, device or FIFO is refused here without being opened as root.
+    const expected = context.command_id orelse return error.NotFoundOrNotRegularFile;
+    // If the path is swapped after that check, NONBLOCK keeps a FIFO from blocking and NOCTTY keeps
+    // a terminal from becoming the controlling terminal. Neither flag affects a regular file.
+    const fd = std.posix.openat(std.posix.AT.FDCWD, std.mem.span(command), .{ .CLOEXEC = true, .NONBLOCK = true, .NOCTTY = true }, 0) catch
         return error.OpenFailed;
     errdefer _ = c.close(fd);
     var st: c.struct_stat = undefined;
     if (c.fstat(fd, &st) != 0) return error.StatFailed;
     if (!common.isMode(st, c.S_IFREG)) return error.NotRegularFile;
-    const expected = context.command_id orelse return error.CommandChanged;
     if (st.st_dev != expected.dev or st.st_ino != expected.ino) return error.CommandChanged;
     var magic: [2]u8 = undefined;
     const got = c.read(fd, &magic, magic.len);
@@ -607,6 +643,13 @@ fn runChild(context: *const common.Context, rule: *const common.Rule, env: *cons
         resolveExecFd(rule, command) catch |err| verificationFailure(fds, err)
     else if (std.mem.indexOfScalar(u8, std.mem.span(command), '/') != null) blk: {
         const verified = openVerifiedCommand(context, command) catch |err| verificationFailure(fds, err);
+        if (!descriptor_exec) {
+            // No descriptor execution on this platform: scripts are refused (elev(5)) and a verified
+            // binary is started by path below. digest and safeowner rules stay refused.
+            if (verified.script) verificationFailure(fds, error.ScriptUnsupported);
+            _ = c.close(verified.fd);
+            break :blk -1;
+        }
         exec_script = verified.script;
         break :blk verified.fd;
     } else -1;

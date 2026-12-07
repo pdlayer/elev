@@ -700,9 +700,13 @@ pub fn matchRule(rule: *const common.Rule, context: *const common.Context) bool 
             for (rule.args[0..rule.argc], 0..) |argument_opt, index| {
                 const argument = argument_opt.?;
                 const value = context.command[index + 1];
-                // Reject ".." against absolute-path matchers to prevent directory escape.
-                if (argument.len != 0 and argument[0] == '/' and hasParentComponent(value)) return false;
-                if (!pattern.matches(argument, pattern.classify(argument), value)) return false;
+                const kind = pattern.classify(argument);
+                // A permit never accepts ".." for an absolute-path matcher or for any glob or regex:
+                // a regex dot or class matches '/', and a glob '*' matches a whole ".." component.
+                // A deny is matched as written, so this check can never narrow a denial.
+                const path_like = kind == .glob or kind == .regex or (argument.len != 0 and argument[0] == '/');
+                if (rule.rule_type == .permit and path_like and hasParentComponent(value)) return false;
+                if (!pattern.matches(argument, kind, value)) return false;
             }
         }
     }
@@ -715,6 +719,32 @@ fn hasParentComponent(path: []const u8) bool {
         if (std.mem.eql(u8, part, "..")) return true;
     }
     return false;
+}
+
+test "a permit with a wildcard matcher never accepts a parent directory component" {
+    const allocator = std.testing.allocator;
+
+    var by_regex = (try parseRuleLine(allocator, "permit root as root cmd /usr/bin/tail --file=/var/log/.+")).?;
+    defer by_regex.deinit(allocator);
+    const regex_inside = [_][]const u8{ "/usr/bin/tail", "--file=/var/log/app/x.log" };
+    const regex_escape = [_][]const u8{ "/usr/bin/tail", "--file=/var/log/../../etc/shadow" };
+    try std.testing.expect(matchRule(&by_regex, &.{ .user = "root", .target_name = "root", .command = &regex_inside }));
+    try std.testing.expect(!matchRule(&by_regex, &.{ .user = "root", .target_name = "root", .command = &regex_escape }));
+
+    var by_glob = (try parseRuleLine(allocator, "permit root as root cmd /usr/bin/ls --dir=/srv/*/data")).?;
+    defer by_glob.deinit(allocator);
+    const glob_inside = [_][]const u8{ "/usr/bin/ls", "--dir=/srv/app/data" };
+    const glob_escape = [_][]const u8{ "/usr/bin/ls", "--dir=/srv/../data" };
+    try std.testing.expect(matchRule(&by_glob, &.{ .user = "root", .target_name = "root", .command = &glob_inside }));
+    try std.testing.expect(!matchRule(&by_glob, &.{ .user = "root", .target_name = "root", .command = &glob_escape }));
+}
+
+test "a parent directory component never lets an argument slip past a deny" {
+    const allocator = std.testing.allocator;
+    var rule = (try parseRuleLine(allocator, "deny root as root cmd /usr/bin/cat /etc/.+")).?;
+    defer rule.deinit(allocator);
+    const detour = [_][]const u8{ "/usr/bin/cat", "/etc/../etc/shadow" };
+    try std.testing.expect(matchRule(&rule, &.{ .user = "root", .target_name = "root", .command = &detour }));
 }
 
 test "duration parser preserves elev units" {

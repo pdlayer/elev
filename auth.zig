@@ -358,6 +358,65 @@ pub fn coordinateAuthentication(io: std.Io, dir_fd: c_int, name: []const u8, exp
     try flow.finish(flow.persistValid());
 }
 
+pub const failure_delay_seconds: c.time_t = 2;
+
+/// Milliseconds still to wait before another password may be verified for the same user.
+pub fn remainingFailureDelay(now: c.time_t, last: c.time_t) u64 {
+    // An unreadable or rewound clock waits the full delay instead of none.
+    if (now == -1 or last > now) return @intCast(failure_delay_seconds * 1000);
+    const elapsed = now - last;
+    if (elapsed >= failure_delay_seconds) return 0;
+    return @intCast((failure_delay_seconds - elapsed) * 1000);
+}
+
+/// Serializes password verification per invoking user and spaces out attempts after a failure.
+/// The terminal lock alone does not: one user can open many terminals, and a process killed
+/// before its failure delay would skip it. The attempt is stamped before the password is
+/// checked, so neither of those avoids the delay. Only a successful check clears the stamp.
+pub const AttemptGuard = struct {
+    dir: RuntimeDir,
+    lock: AuthLock,
+
+    pub fn begin(user: []const u8) Error!AttemptGuard {
+        var dir = try RuntimeDir.create();
+        errdefer dir.close();
+        var user_hash_buf: [17]u8 = undefined;
+        var name_buf: [max_name]u8 = undefined;
+        const name = std.mem.printSentinel(&name_buf, "fail_{s}", .{userHash(user, &user_hash_buf)}, 0) catch
+            return error.AuthenticationCoordinationFailed;
+        var lock = try AuthLock.openIn(dir.fd, name, 0);
+        errdefer lock.deinit();
+        try lock.acquire();
+        var st: c.struct_stat = undefined;
+        if (c.fstat(lock.fd, &st) != 0) return error.AuthenticationCoordinationFailed;
+        // A non-empty file is the stamp of an attempt that did not succeed.
+        if (st.st_size != 0) sleepMs(remainingFailureDelay(c.time(null), modifiedSeconds(&st)));
+        if (c.ftruncate(lock.fd, 0) != 0 or c.lseek(lock.fd, 0, c.SEEK_SET) == -1)
+            return error.AuthenticationCoordinationFailed;
+        common.writeAllFd(lock.fd, "x") catch return error.AuthenticationCoordinationFailed;
+        return .{ .dir = dir, .lock = lock };
+    }
+
+    pub fn succeed(self: *AttemptGuard) void {
+        _ = c.ftruncate(self.lock.fd, 0);
+    }
+
+    pub fn deinit(self: *AttemptGuard) void {
+        self.lock.deinit();
+        self.dir.close();
+    }
+};
+
+test "a failed attempt delays the next one and a stale stamp does not" {
+    const now: c.time_t = 1000;
+    try std.testing.expectEqual(@as(u64, 2000), remainingFailureDelay(now, now));
+    try std.testing.expectEqual(@as(u64, 1000), remainingFailureDelay(now, now - 1));
+    try std.testing.expectEqual(@as(u64, 0), remainingFailureDelay(now, now - 2));
+    try std.testing.expectEqual(@as(u64, 0), remainingFailureDelay(now, now - 3600));
+    try std.testing.expectEqual(@as(u64, 2000), remainingFailureDelay(now, now + 5));
+    try std.testing.expectEqual(@as(u64, 2000), remainingFailureDelay(-1, now));
+}
+
 pub fn timeoutValid(limit: c_long, now: c.time_t, modified: c.time_t) bool {
     return limit >= 0 and now != -1 and modified <= now and now - modified <= limit;
 }

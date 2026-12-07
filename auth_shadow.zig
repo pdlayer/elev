@@ -132,10 +132,14 @@ const AuthFlow = struct {
             }
             var answer = try auth.promptPassword(self.user, self.non_interactive);
             defer answer.deinit();
+            // Taken after the prompt so a terminal left waiting for input does not hold up the user's others.
+            var attempt = try auth.AttemptGuard.begin(self.user);
+            defer attempt.deinit();
             if (!verifyPasswordHash(answer.bytes, hash_copy)) {
                 auth.sleepMs(2000);
                 return error.AuthenticationFailed;
             }
+            attempt.succeed();
         }
         if (self.persist != 0) try auth.updatePersist(self.user.ptr, self.key, self.data);
     }
