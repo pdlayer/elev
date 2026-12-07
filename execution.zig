@@ -596,7 +596,8 @@ fn closeInheritedFds(keep_first: c_int, keep_second: c_int) void {
     }
 }
 
-fn runChild(context: *const common.Context, rule: *const common.Rule, env: *const std.process.Environ.Map, fds: *[2]c_int, argv: [*c][*c]u8, command: [*:0]const u8, target_name: [*:0]const u8, home: ?[*:0]const u8, pty: ?*const Pty) noreturn {
+fn runChild(context: *const common.Context, rule: *const common.Rule, env: *const std.process.Environ.Map, fds: *[2]c_int, argv: [*c][*c]u8, command: [*:0]const u8, target_name: [*:0]const u8, home: ?[*:0]const u8, pty: ?*const Pty, watched: []const common.signals.Sig) noreturn {
+    common.signals.unwatch(watched);
     _ = c.close(fds[0]);
     if (pty) |device| {
         attachPty(device, fds);
@@ -764,7 +765,7 @@ pub fn run(io: std.Io, allocator: std.mem.Allocator, context: *const common.Cont
         _ = c.close(fds[1]);
         return error.ForkFailed;
     }
-    if (pid == 0) runChild(context, rule, &env, &fds, argv.items.ptr, command.ptr, target_name.ptr, if (home) |value| value.ptr else null, if (pty) |*device| device else null);
+    if (pid == 0) runChild(context, rule, &env, &fds, argv.items.ptr, command.ptr, target_name.ptr, if (home) |value| value.ptr else null, if (pty) |*device| device else null, watched);
     common.signals.forwardTo(@intCast(pid));
 
     _ = c.close(fds[1]);
