@@ -1,12 +1,8 @@
 #define _GNU_SOURCE
-// translate-c cannot translate glibc's __builtin_object_size() fortify
-// wrappers (they pass a C bool where a c_int is expected), and this header is
-// only translated, never compiled: no C object code is linked. Keep the level
-// at 0 so the generated declarations stay usable.
+// Avoid glibc fortify wrappers (incompatible with translate-c); header is only translated.
 #define _FORTIFY_SOURCE 0
 #if defined(__linux__) && !defined(__GLIBC__) && __has_include(<bits/alltypes.h>) && !defined(__DEFINED_struct_timespec)
-// musl's struct timespec uses unnamed bitfields for 32-bit endianness padding,
-// which causes translate-c to demote struct timespec (and struct stat) to opaque.
+// Avoid musl's unnamed bitfields in struct timespec, which make translate-c demote it to opaque.
 #define __NEED_time_t
 #include <bits/alltypes.h>
 struct timespec {

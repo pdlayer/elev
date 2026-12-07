@@ -16,8 +16,7 @@ OPTIMIZE ?= ReleaseSafe
 ZIG_FLAGS ?=
 ZIG_ENV ?=
 
-# Systems without GCC's crtbeginS.o (e.g. Chimera Linux with LLVM compiler-rt)
-# fail Zig's native libc detection; fall back to Zig's bundled musl libc.
+# Fall back to Zig's bundled musl when native libc detection fails (e.g. without GCC's crtbeginS.o).
 ifeq ($(filter clean uninstall,$(MAKECMDGOALS)),)
 ifeq ($(shell uname -s),Linux)
 ifneq ($(shell $(ZIG) libc >/dev/null 2>&1 && echo ok),ok)
@@ -65,8 +64,7 @@ install: build
 	$(MKDIR) $(DESTDIR)$(FISHCOMPDIR)
 	$(INSTALL_DATA) elev.fish $(DESTDIR)$(FISHCOMPDIR)/elev.fish
 	$(MKDIR) $(DESTDIR)$(PAMDIR)
-	@# An existing profile belongs to the administrator and is kept.
-	@# Debian-style systems have common-auth instead of system-auth.
+	@# Keep an existing admin profile; otherwise pick Debian or default layout.
 	@if [ -f $(DESTDIR)$(PAMDIR)/elev ]; then \
 		echo "keeping existing $(DESTDIR)$(PAMDIR)/elev"; \
 	else \

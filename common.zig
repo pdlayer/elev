@@ -1,11 +1,28 @@
 const std = @import("std");
+const builtin = @import("builtin");
 
 pub const c = @import("elev_c");
 
-// On Linux the kernel termios layout differs from libc's larger structure.
-// Call the kernel with Zig's linux.termios layout to avoid libc overwriting it.
+pub fn isMode(st: c.struct_stat, kind: c.mode_t) bool {
+    return (st.st_mode & c.S_IFMT) == kind;
+}
+
+pub fn writeAllFd(fd: c_int, bytes: []const u8) !void {
+    var written: usize = 0;
+    while (written < bytes.len) {
+        const n = c.write(fd, bytes[written..].ptr, bytes.len - written);
+        if (n < 0) {
+            if (std.c._errno().* == c.EINTR) continue;
+            return error.WriteFailed;
+        }
+        if (n == 0) return error.WriteFailed;
+        written += @intCast(n);
+    }
+}
+
+// Linux kernel termios differs from libc's layout; call the kernel directly.
 pub fn terminalGet(fd: c_int) !std.posix.termios {
-    if (@import("builtin").target.os.tag != .linux) return std.posix.tcgetattr(fd);
+    if (builtin.target.os.tag != .linux) return std.posix.tcgetattr(fd);
     while (true) {
         var state: std.posix.termios = undefined;
         switch (std.os.linux.errno(std.os.linux.tcgetattr(fd, &state))) {
@@ -20,7 +37,7 @@ pub fn terminalGet(fd: c_int) !std.posix.termios {
 }
 
 pub fn terminalSet(fd: c_int, action: std.posix.TCSA, state: std.posix.termios) !void {
-    if (@import("builtin").target.os.tag != .linux) return std.posix.tcsetattr(fd, action, state);
+    if (builtin.target.os.tag != .linux) return std.posix.tcsetattr(fd, action, state);
     while (true) {
         switch (std.os.linux.errno(std.os.linux.tcsetattr(fd, action, &state))) {
             .SUCCESS => return,
@@ -43,8 +60,6 @@ pub const max_env_keep: usize = 64;
 pub const max_setenv: usize = 64;
 pub const max_path: usize = 4096;
 
-/// Compared alongside the textual path so that a symbolic link or another
-/// spelling cannot slip past a deny rule.
 pub const FileId = struct {
     dev: c.dev_t,
     ino: c.ino_t,
@@ -56,8 +71,7 @@ pub const FileId = struct {
 
 pub fn fileIdZ(path: [*:0]const u8) ?FileId {
     var st: c.struct_stat = undefined;
-    if (c.stat(path, &st) != 0) return null;
-    if ((st.st_mode & c.S_IFMT) != c.S_IFREG) return null;
+    if (c.stat(path, &st) != 0 or !isMode(st, c.S_IFREG)) return null;
     return .{ .dev = st.st_dev, .ino = st.st_ino };
 }
 
@@ -71,13 +85,11 @@ pub fn fileId(path: []const u8) ?FileId {
 
 fn isExecutableFileZ(path: [*:0]const u8) bool {
     var st: c.struct_stat = undefined;
-    if (c.stat(path, &st) != 0) return false;
-    if ((st.st_mode & c.S_IFMT) != c.S_IFREG) return false;
+    if (c.stat(path, &st) != 0 or !isMode(st, c.S_IFREG)) return false;
     return (st.st_mode & (c.S_IXUSR | c.S_IXGRP | c.S_IXOTH)) != 0;
 }
 
-/// Symbolic links are deliberately preserved, so a policy naming a symlinked
-/// path keeps working.
+/// Lexical canonicalization preserving symlinks.
 pub fn canonicalizeAbsolute(allocator: std.mem.Allocator, path: []const u8) std.mem.Allocator.Error![]u8 {
     var parts = std.ArrayList([]const u8).empty;
     defer parts.deinit(allocator);
@@ -100,9 +112,7 @@ pub fn canonicalizeAbsolute(allocator: std.mem.Allocator, path: []const u8) std.
     return out.toOwnedSlice(allocator);
 }
 
-/// Resolved here rather than by the child's exec, so that policy compares the
-/// path that actually runs. Unresolvable names are returned unchanged for exec
-/// to report.
+/// Resolves `name` against CWD or `safe_path`; returns `name` unchanged if not found.
 pub fn resolveCommandPath(allocator: std.mem.Allocator, name: []const u8) std.mem.Allocator.Error![]u8 {
     if (name.len == 0) return allocator.dupe(u8, name);
     if (name[0] == '/') return canonicalizeAbsolute(allocator, name);
@@ -140,11 +150,10 @@ pub const Rule = struct {
     who: []u8,
     is_group: bool = false,
     as_user: []u8,
-    /// Line the rule was read from, reported in the audit trail.
     line: usize = 0,
     cmd: ?[]u8 = null,
     deny_cmd: ?[]u8 = null,
-    /// Only ever used to widen a denial, never a permission.
+    // Used only to widen denials, never permissions.
     cmd_id: ?FileId = null,
     deny_cmd_id: ?FileId = null,
     args: [max_argc]?[]u8 = @splat(null),
@@ -179,20 +188,12 @@ pub const Rule = struct {
 
 pub const ContextError = error{ CurrentUserLookupFailed, GroupsLookupFailed, UnknownTargetUser, OutOfMemory };
 
-/// What the caller asked to run: an explicit command line, the target user's
-/// shell, or that shell as a login shell.
 pub const Mode = enum { command, shell, login };
 
-/// Caller-controlled bytes are escaped and passed as a "%s" argument, so a
-/// command line can neither forge a log line nor be read as a format string.
 pub const audit = struct {
-    /// Syslog records are emitted as a sequence of messages no larger than this.
     const max_message: usize = 2048;
-    /// Room reserved at the end of a chunk for the "[part N/M]" marker.
     const part_reserve: usize = 24;
     const chunk_size: usize = max_message - part_reserve;
-    /// Upper bound on records per event, so one invocation with a huge argument
-    /// vector cannot flood the log. The first parts and the last one are kept.
     const max_parts: usize = 32;
 
     pub const Priority = enum { info, notice, warning };
@@ -207,8 +208,6 @@ pub const audit = struct {
         detail: ?[]const u8 = null,
     };
 
-    /// Must run before anything else can reach syslog, or the identity falls back
-    /// to a caller-chosen argv[0] and the user facility.
     pub fn open() void {
         c.openlog("elev", c.LOG_PID | c.LOG_NDELAY, c.LOG_AUTHPRIV);
     }
@@ -222,23 +221,23 @@ pub const audit = struct {
         var storage = std.ArrayList(u8).empty;
         defer storage.deinit(allocator);
         var out = Builder{ .allocator = allocator, .list = &storage };
-        out.plain(event.kind);
-        out.plain(": user=");
+        out.append(event.kind);
+        out.append(": user=");
         out.quoted(event.user);
         if (event.target.len != 0) {
-            out.plain(" target=");
+            out.append(" target=");
             out.quoted(event.target);
         }
         if (event.tty) |tty| {
-            out.plain(" tty=");
+            out.append(" tty=");
             out.quoted(tty);
         }
         if (event.detail) |detail| {
-            out.plain(" detail=");
+            out.append(" detail=");
             out.quoted(detail);
         }
         if (event.command.len != 0) {
-            out.plain(" cmd=");
+            out.append(" cmd=");
             for (event.command, 0..) |argument, index| {
                 if (index != 0) out.byte(' ');
                 out.quoted(argument);
@@ -250,16 +249,13 @@ pub const audit = struct {
             .notice => c.LOG_NOTICE,
             .warning => c.LOG_WARNING,
         };
-        // A command line can be longer than a single syslog record. Emit it in
-        // numbered parts instead of cutting it off: otherwise a short harmless
-        // argument could push the interesting ones out of the log entirely.
         if (message.len <= max_message - 1) {
             emitSyslog(priority, message);
             return;
         }
+        // Split long messages into numbered parts, keeping the head and tail.
         const parts = (message.len + chunk_size - 1) / chunk_size;
-        var index: usize = 0;
-        while (index < parts) : (index += 1) {
+        for (0..parts) |index| {
             if (parts > max_parts and index >= max_parts - 1 and index != parts - 1) {
                 if (index == max_parts - 1) {
                     var note: [128]u8 = undefined;
@@ -272,10 +268,7 @@ pub const audit = struct {
             const end = @min(start + chunk_size, message.len);
             var line: [max_message]u8 = undefined;
             @memcpy(line[0 .. end - start], message[start..end]);
-            const suffix: []const u8 = std.mem.print(line[end - start ..], " [part {d}/{d}]", .{
-                index + 1,
-                parts,
-            }) catch line[end - start .. end - start];
+            const suffix = std.mem.print(line[end - start ..], " [part {d}/{d}]", .{ index + 1, parts }) catch line[end - start .. end - start];
             line[end - start + suffix.len] = 0;
             c.syslog(priority, "%s", &line);
         }
@@ -289,9 +282,7 @@ pub const audit = struct {
         c.syslog(priority, "%s", &line);
     }
 
-    /// Name of the controlling terminal without the "/dev/" prefix. It is only
-    /// reported when elev actually has one: stdin may refer to a terminal that
-    /// belongs to a different session and can be chosen by the caller.
+    /// Controlling terminal name without "/dev/" (never falls back to stdin).
     pub fn ttyName(buf: []u8) ?[]const u8 {
         const fd = std.posix.openat(std.posix.AT.FDCWD, "/dev/tty", .{ .CLOEXEC = true }, 0) catch return null;
         defer _ = c.close(fd);
@@ -320,10 +311,6 @@ pub const audit = struct {
             };
         }
 
-        fn plain(self: *Builder, bytes: []const u8) void {
-            self.append(bytes);
-        }
-
         fn quoted(self: *Builder, bytes: []const u8) void {
             self.byte('"');
             for (bytes) |ch| {
@@ -344,10 +331,7 @@ pub const audit = struct {
     };
 };
 
-/// The prompt turns echo off and a command may reconfigure the line discipline,
-/// so a terminating signal must not kill elev before that is undone. Handlers
-/// only record the signal and forward it to the child; the caller decides whether
-/// to re-raise it afterwards.
+// Records signals and optionally forwards them to the child so terminal/PAM cleanup runs first.
 pub const signals = struct {
     pub const Sig = std.posix.SIG;
 
@@ -355,7 +339,6 @@ pub const signals = struct {
     pub const on_wait_pty = [_]Sig{ .INT, .QUIT, .TERM, .HUP, .WINCH };
     pub const on_prompt = [_]Sig{ .INT, .QUIT, .TERM, .HUP, .TSTP };
 
-    /// Zero is not a valid signal number, so it doubles as "nothing pending".
     var pending = std.atomic.Value(u32).init(0);
     var forward_pid = std.atomic.Value(i32).init(0);
 
@@ -369,16 +352,12 @@ pub const signals = struct {
         var action = std.posix.Sigaction{
             .handler = .{ .handler = handler },
             .mask = std.posix.sigemptyset(),
-            // No SA_RESTART: a blocked read must fail with EINTR so that the
-            // caller reaches its cleanup path.
-            .flags = 0,
+            .flags = 0, // No SA_RESTART so blocked reads return EINTR.
         };
         std.posix.sigaction(signo, &action, null);
     }
 
-    /// Signals the caller started elev with ignored (for example SIGHUP under
-    /// nohup). They stay ignored, so the command inherits that disposition
-    /// across exec instead of being killed by a forwarded copy.
+    // Preserve signals ignored on startup (e.g. SIGHUP under nohup).
     var ignored: u64 = 0;
 
     fn bit(signo: Sig) u64 {
@@ -411,23 +390,19 @@ pub const signals = struct {
         }
     }
 
-    /// Deliver signals that arrive while waiting to the child as well.
     pub fn forwardTo(pid: i32) void {
         forward_pid.store(pid, .monotonic);
     }
 
     pub fn taken() ?Sig {
         const value = pending.swap(0, .monotonic);
-        if (value == 0) return null;
-        // Only ever stored from a delivered signal, so the tag is valid.
-        return @fromBackingInt(@intCast(value));
+        return if (value == 0) null else @fromBackingInt(@intCast(value));
     }
 
     pub fn isStop(signo: Sig) bool {
         return signo == .TSTP or signo == .TTIN or signo == .TTOU;
     }
 
-    /// For a stop signal this suspends the process and returns after it resumes.
     pub fn reraise(signo: Sig) void {
         apply(signo, std.posix.SIG.DFL);
         std.posix.raise(signo) catch {};
@@ -440,15 +415,11 @@ pub fn uidFromUnsignedLong(value: c_ulong) ?c.uid_t {
 
 fn allDigits(text: []const u8) bool {
     if (text.len == 0) return false;
-    for (text) |ch| {
-        if (!std.ascii.isDigit(ch)) return false;
-    }
+    for (text) |ch| if (!std.ascii.isDigit(ch)) return false;
     return true;
 }
 
-/// A name, a decimal user id, or a decimal user id with a leading '#'. Only a
-/// plain digit sequence counts as an id, so no sign, whitespace or empty string
-/// is silently read as user 0.
+/// Accepts username, decimal UID, or "#UID".
 pub fn lookupUserZ(spec: [:0]const u8) ?*c.struct_passwd {
     const explicit_id = spec.len > 1 and spec[0] == '#';
     const numeric: [:0]const u8 = if (explicit_id) spec[1..] else spec;
@@ -457,13 +428,10 @@ pub fn lookupUserZ(spec: [:0]const u8) ?*c.struct_passwd {
         const uid = uidFromUnsignedLong(parsed) orelse return null;
         return c.getpwuid(uid);
     }
-    // '#' introduces an id and is never part of a name.
     if (explicit_id) return null;
     return c.getpwnam(spec.ptr);
 }
 
-/// `target_user` borrows the command-line storage; the command vector, the
-/// resolved command path, and all passwd/group results are copied.
 pub const Context = struct {
     user: []const u8,
     uid: c.uid_t = 0,
@@ -476,10 +444,8 @@ pub const Context = struct {
     target_name: [:0]const u8,
     target_home: []const u8 = "/",
     target_shell: []const u8 = "/bin/sh",
-    /// Argument vector whose first element is the resolved absolute path.
     command: []const []const u8,
     command_id: ?FileId = null,
-    /// The command is the target's shell, entered as a login shell.
     login: bool = false,
     owned_command: []const []const u8 = &.{},
     owned_command_path: []const u8 = &.{},
@@ -503,9 +469,7 @@ pub const Context = struct {
         const count = c.getgroups(0, null);
         if (count == -1) return error.GroupsLookupFailed;
         const supplied: usize = @intCast(count);
-        // getgroups(2) lists supplementary groups only. The effective gid and the
-        // passwd primary gid are memberships too, and a group-scoped deny must not
-        // slip past just because a session did not materialise them as extras.
+        // Include egid and primary passwd gid alongside supplementary groups.
         const total = supplied + 2;
         {
             result.groups = try allocator.alloc(c.gid_t, total);
@@ -539,8 +503,6 @@ pub const Context = struct {
         result.target_shell = try allocator.dupe(u8, if (target.*.pw_shell) |p| std.mem.span(p) else "/bin/sh");
         errdefer allocator.free(result.target_shell);
 
-        // A shell invocation carries no command line of its own, so the target's
-        // own shell becomes the command that policy sees, logs, and executes.
         const shell = [_][]const u8{if (result.target_shell.len != 0) result.target_shell else "/bin/sh"};
         const requested = if (mode == .command) command else shell[0..];
         if (requested.len != 0) {
@@ -640,7 +602,7 @@ test "audit messages escape caller controlled bytes" {
     var storage = std.ArrayList(u8).empty;
     defer storage.deinit(std.testing.allocator);
     var out = audit.Builder{ .allocator = std.testing.allocator, .list = &storage };
-    out.plain("denied: user=");
+    out.append("denied: user=");
     out.quoted("al\nice\"");
     try std.testing.expectEqualStrings("denied: user=\"al\\x0aice\\x22\"", out.finish());
 }
@@ -649,11 +611,11 @@ test "audit messages keep arguments past the old 2048 byte limit" {
     var storage = std.ArrayList(u8).empty;
     defer storage.deinit(std.testing.allocator);
     var out = audit.Builder{ .allocator = std.testing.allocator, .list = &storage };
-    out.plain("started: cmd=");
+    out.append("started: cmd=");
     var filler: [5000]u8 = undefined;
     @memset(&filler, 'A');
     out.quoted(&filler);
-    out.plain(" ");
+    out.append(" ");
     out.quoted("--exec=/bin/sh");
     const message = out.finish();
     try std.testing.expect(std.mem.endsWith(u8, message, "\"--exec=/bin/sh\""));

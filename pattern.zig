@@ -164,13 +164,10 @@ fn globMatch(text: []const u8, value: []const u8) bool {
     return p == text.len;
 }
 
-/// A wildcard never crosses a path separator: `*`, `?` and bracket classes match
-/// inside one component only, as a shell glob does. Otherwise a pattern such as
-/// /var/log/app/* would also accept /var/log/app/../../etc/shadow.
+// Wildcards never cross '/'.
 fn retryGlob(star_after: ?usize, p: *usize, star_value: *usize, v: *usize, value: []const u8) bool {
     const after = star_after orelse return false;
-    if (star_value.* == value.len) return false;
-    if (value[star_value.*] == '/') return false;
+    if (star_value.* == value.len or value[star_value.*] == '/') return false;
     star_value.* += 1;
     v.* = star_value.*;
     p.* = after;
@@ -228,9 +225,7 @@ fn atomMatches(atom: []const u8, byte: u8) bool {
     return atom[0] == '.' or atom[0] == byte;
 }
 
-// A concatenation of atoms, matched by walking the value once and keeping the set
-// of atoms it could currently be inside. The state set is bounded by the pattern,
-// so an argument of any length is matched exactly.
+// Linear-time NFA matcher over a bounded atom list.
 const Repeat = enum { once, optional, star };
 
 const Program = struct {
@@ -253,7 +248,7 @@ fn compile(text: []const u8, out: *Program) Error!void {
     var i: usize = 0;
     while (i < text.len) {
         const atom = try nextAtom(text, &i);
-        // '+' is one mandatory repetition followed by any number of further ones.
+        // '+' expands to one mandatory atom followed by '*'.
         const repeats: []const Repeat = if (atom.max == null)
             if (atom.min == 0) &.{.star} else &.{ .once, .star }
         else if (atom.min == 0) &.{.optional} else &.{.once};
@@ -267,8 +262,6 @@ fn compile(text: []const u8, out: *Program) Error!void {
     }
 }
 
-/// A skippable atom only ever leads to the next one, so one forward sweep closes
-/// the set.
 fn closeSkippable(program: *const Program, states: *StateSet) void {
     for (0..program.len) |i| {
         if (states.isSet(i) and program.repeat[i] != .once) states.set(i + 1);

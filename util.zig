@@ -5,9 +5,9 @@ pub const max_keepenv_value_len: usize = 1024;
 pub const max_setenv_value_len: usize = 4096;
 
 pub fn validEnvName(name: []const u8) bool {
-    if (name.len == 0 or !isNameStart(name[0])) return false;
+    if (name.len == 0 or !(std.ascii.isAlphabetic(name[0]) or name[0] == '_')) return false;
     for (name[1..]) |ch| {
-        if (!isNameContinue(ch)) return false;
+        if (!(std.ascii.isAlphanumeric(ch) or ch == '_')) return false;
     }
     return true;
 }
@@ -20,31 +20,17 @@ pub fn isPamEnvName(name: []const u8) bool {
         std.mem.startsWith(u8, name, "LC_");
 }
 
-/// TERM and locale values imported automatically or from PAM reach lookup
-/// machinery, so anything that could name a file or carry a format directive is
-/// refused.
+/// Reject control chars, '/', and '%' in auto-inherited TERM/locale values.
 pub fn isSafeInheritedValue(value: []const u8) bool {
     if (value.len > max_keepenv_value_len) return false;
     for (value) |ch| {
-        if (ch < 0x20 or ch >= 0x7f) return false;
-        if (ch == '/' or ch == '%') return false;
+        if (ch < 0x20 or ch >= 0x7f or ch == '/' or ch == '%') return false;
     }
     return true;
 }
 
-/// An administrator-requested value only needs to fit the bounded environment
-/// representation. Zig slices cannot contain an embedded terminator when they
-/// come from the process environment or the line-oriented policy parser.
 pub fn isRepresentablePolicyValue(value: []const u8) bool {
     return value.len <= max_setenv_value_len and std.mem.indexOfScalar(u8, value, 0) == null;
-}
-
-fn isNameStart(ch: u8) bool {
-    return std.ascii.isAlphabetic(ch) or ch == '_';
-}
-
-fn isNameContinue(ch: u8) bool {
-    return std.ascii.isAlphanumeric(ch) or ch == '_';
 }
 
 test "environment variable name validation matches C behavior" {

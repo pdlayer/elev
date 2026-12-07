@@ -8,10 +8,6 @@ const c = @import("elev_c");
 
 extern fn dprintf(fd: c_int, format: [*:0]const u8, ...) c_int;
 
-fn errnoPtr() *c_int {
-    return std.c._errno();
-}
-
 const Terminal = struct {
     fd: c_int = -1,
     state: std.posix.termios = undefined,
@@ -35,14 +31,12 @@ const Terminal = struct {
             .kind = "terminal restore failed",
             .user = context.user,
             .target = context.target_name,
-            .detail = std.mem.span(c.strerror(errnoPtr().*)),
+            .detail = std.mem.span(c.strerror(std.c._errno().*)),
         });
         if (self.fd != c.STDIN_FILENO) _ = c.close(self.fd);
         self.saved = false;
     }
 
-    /// The caller's terminal must stop interpreting input and translating output,
-    /// or every keystroke and newline would be processed twice.
     fn makeRaw(self: *Terminal) bool {
         if (!self.saved) return false;
         var raw = self.state;
@@ -66,9 +60,6 @@ const Terminal = struct {
     }
 };
 
-/// Without one, the caller keeps a descriptor for the same terminal a root
-/// process reads from, which is the classic hijacking surface. With one, the
-/// command gets its own session and terminal and elev copies bytes between them.
 const Pty = struct {
     master: c_int = -1,
     name: [64]u8 = undefined,
@@ -89,8 +80,6 @@ const Pty = struct {
         @memcpy(self.name[0..name.len], name);
         self.name[name.len] = 0;
         self.name_len = name.len;
-        // Start from the caller's own settings so the command sees the terminal it
-        // would have seen.
         if (common.terminalGet(reference)) |state| {
             common.terminalSet(master, .NOW, state) catch {};
         } else |_| {}
@@ -114,8 +103,6 @@ const Pty = struct {
     }
 };
 
-/// macOS has no pipe2; nothing else runs between the two calls here, so setting
-/// the flag afterwards is equivalent.
 const has_pipe2 = switch (builtin.target.os.tag) {
     .linux, .freebsd, .netbsd, .openbsd, .dragonfly, .illumos, .emscripten, .serenity => true,
     else => false,
@@ -137,12 +124,7 @@ fn pipeCloexec() ![2]c_int {
     return fds;
 }
 
-const ValuePolicy = enum {
-    /// Automatic TERM and PAM locale values reach lookup machinery.
-    inherited,
-    /// Copied because administrator policy explicitly requested the value.
-    requested,
-};
+const ValuePolicy = enum { inherited, requested };
 
 fn acceptableValue(policy: ValuePolicy, value: []const u8) bool {
     return switch (policy) {
@@ -151,7 +133,6 @@ fn acceptableValue(policy: ValuePolicy, value: []const u8) bool {
     };
 }
 
-/// A value that fails validation is treated as if the variable were unset.
 fn saveEnv(name: [*:0]const u8, slot: *?[*:0]u8, policy: ValuePolicy, saved_errno: *c_int) bool {
     slot.* = null;
     const value = c.getenv(name) orelse return true;
@@ -162,30 +143,40 @@ fn saveEnv(name: [*:0]const u8, slot: *?[*:0]u8, policy: ValuePolicy, saved_errn
     return false;
 }
 
-fn safeSetenv(name: [*:0]const u8, value: [*:0]const u8) bool {
-    return c.setenv(name, value, 1) == 0;
+fn dupeZ(slice: []const u8, saved_errno: *c_int) ?[:0]u8 {
+    return std.heap.c_allocator.dupeSentinel(u8, slice, 0) catch {
+        saved_errno.* = c.ENOMEM;
+        return null;
+    };
+}
+
+fn setEnvZ(name: [*:0]const u8, value: [*:0]const u8, saved_errno: *c_int) bool {
+    if (c.setenv(name, value, 1) == 0) return true;
+    saved_errno.* = std.c._errno().*;
+    return false;
+}
+
+fn unsetEnvZ(name: [*:0]const u8, saved_errno: *c_int) bool {
+    if (c.unsetenv(name) == 0) return true;
+    saved_errno.* = std.c._errno().*;
+    return false;
 }
 
 extern var environ: [*c][*c]u8;
 
 fn clearEnvironment() bool {
-    // Of the supported systems only glibc and FreeBSD declare clearenv; the loop
-    // below is the fallback everywhere else.
     if (builtin.target.abi == .gnu or builtin.target.os.tag == .freebsd) {
         if (c.clearenv() == 0) return true;
-        if (errnoPtr().* != c.ENOSYS) return false;
+        if (std.c._errno().* != c.ENOSYS) return false;
     }
     while (environ != null and environ[0] != null) {
         const entry: [*:0]u8 = @ptrCast(environ[0]);
         const eq = c.strchr(entry, '=') orelse return false;
         const len: usize = @intCast(@intFromPtr(eq) - @intFromPtr(entry));
         const name: [*c]u8 = @ptrCast(c.calloc(len + 1, 1) orelse return false);
+        defer c.free(name);
         @memcpy(name[0..len], entry[0..len]);
-        if (c.unsetenv(name) != 0) {
-            c.free(name);
-            return false;
-        }
-        c.free(name);
+        if (c.unsetenv(name) != 0) return false;
     }
     return true;
 }
@@ -193,22 +184,12 @@ fn clearEnvironment() bool {
 fn applyPamEnv(env: *const std.process.Environ.Map, saved_errno: *c_int) bool {
     for (env.keys(), env.values()) |name_slice, value_slice| {
         if (name_slice.len == 0 or name_slice.len > util.max_env_name_len) continue;
-        if (!util.isPamEnvName(name_slice)) continue;
-        if (!util.isSafeInheritedValue(value_slice)) continue;
-        const name = std.heap.c_allocator.dupeSentinel(u8, name_slice, 0) catch {
-            saved_errno.* = c.ENOMEM;
-            return false;
-        };
+        if (!util.isPamEnvName(name_slice) or !util.isSafeInheritedValue(value_slice)) continue;
+        const name = dupeZ(name_slice, saved_errno) orelse return false;
         defer std.heap.c_allocator.free(name);
-        const value = std.heap.c_allocator.dupeSentinel(u8, value_slice, 0) catch {
-            saved_errno.* = c.ENOMEM;
-            return false;
-        };
+        const value = dupeZ(value_slice, saved_errno) orelse return false;
         defer std.heap.c_allocator.free(value);
-        if (!safeSetenv(name.ptr, value.ptr)) {
-            saved_errno.* = errnoPtr().*;
-            return false;
-        }
+        if (!setEnvZ(name.ptr, value.ptr, saved_errno)) return false;
     }
     return true;
 }
@@ -216,36 +197,18 @@ fn applyPamEnv(env: *const std.process.Environ.Map, saved_errno: *c_int) bool {
 fn applySetenv(rule: *const common.Rule, values: *const [common.max_setenv]?[*:0]u8, saved_errno: *c_int) bool {
     for (rule.setenv[0..rule.setenv_count], 0..) |item_opt, i| {
         const item = item_opt.?;
-        const name = std.heap.c_allocator.dupeSentinel(u8, item.name, 0) catch {
-            saved_errno.* = c.ENOMEM;
-            return false;
-        };
+        const name = dupeZ(item.name, saved_errno) orelse return false;
         defer std.heap.c_allocator.free(name);
         switch (item.action) {
             .literal => {
-                const value_z = std.heap.c_allocator.dupeSentinel(u8, item.value.?, 0) catch {
-                    saved_errno.* = c.ENOMEM;
-                    return false;
-                };
+                const value_z = dupeZ(item.value.?, saved_errno) orelse return false;
                 defer std.heap.c_allocator.free(value_z);
-                if (!safeSetenv(name.ptr, value_z.ptr)) {
-                    saved_errno.* = errnoPtr().*;
-                    return false;
-                }
+                if (!setEnvZ(name.ptr, value_z.ptr, saved_errno)) return false;
             },
             .copy, .copy_from => if (values[i]) |value| {
-                if (!safeSetenv(name.ptr, value)) {
-                    saved_errno.* = errnoPtr().*;
-                    return false;
-                }
-            } else if (c.unsetenv(name.ptr) != 0) {
-                saved_errno.* = errnoPtr().*;
-                return false;
-            },
-            .remove => if (c.unsetenv(name.ptr) != 0) {
-                saved_errno.* = errnoPtr().*;
-                return false;
-            },
+                if (!setEnvZ(name.ptr, value, saved_errno)) return false;
+            } else if (!unsetEnvZ(name.ptr, saved_errno)) return false,
+            .remove => if (!unsetEnvZ(name.ptr, saved_errno)) return false,
         }
     }
     return true;
@@ -261,15 +224,12 @@ fn secureEnv(rule: *const common.Rule, context: *const common.Context, env: *con
         for (&keep) |value| if (value) |p| c.free(p);
         for (&setenv_values) |value| if (value) |p| c.free(p);
         if (term) |p| c.free(p);
-        if (!ok and saved_errno != 0) errnoPtr().* = saved_errno;
+        if (!ok and saved_errno != 0) std.c._errno().* = saved_errno;
     }
 
     const allocator = std.heap.c_allocator;
     for (rule.keepenv[0..rule.keepenv_count], 0..) |item, i| {
-        const name = allocator.dupeSentinel(u8, item.?, 0) catch {
-            saved_errno = c.ENOMEM;
-            return false;
-        };
+        const name = dupeZ(item.?, &saved_errno) orelse return false;
         defer allocator.free(name);
         if (!saveEnv(name.ptr, &keep[i], .requested, &saved_errno)) return false;
     }
@@ -281,35 +241,20 @@ fn secureEnv(rule: *const common.Rule, context: *const common.Context, env: *con
             .copy_from => item.value.?,
             .remove, .literal => continue,
         };
-        const source_z = allocator.dupeSentinel(u8, source, 0) catch {
-            saved_errno = c.ENOMEM;
-            return false;
-        };
+        const source_z = dupeZ(source, &saved_errno) orelse return false;
         defer allocator.free(source_z);
         if (!saveEnv(source_z.ptr, &setenv_values[i], .requested, &saved_errno)) return false;
     }
     if (!clearEnvironment()) {
-        saved_errno = errnoPtr().*;
+        saved_errno = std.c._errno().*;
         return false;
     }
-    if (!safeSetenv("PATH", common.safe_path)) {
-        saved_errno = errnoPtr().*;
-        return false;
-    }
-    if (term) |value| if (!safeSetenv("TERM", value)) {
-        saved_errno = errnoPtr().*;
-        return false;
-    };
+    if (!setEnvZ("PATH", common.safe_path, &saved_errno)) return false;
+    if (term) |value| if (!setEnvZ("TERM", value, &saved_errno)) return false;
     for (rule.keepenv[0..rule.keepenv_count], 0..) |item, i| if (keep[i]) |value| {
-        const name = allocator.dupeSentinel(u8, item.?, 0) catch {
-            saved_errno = c.ENOMEM;
-            return false;
-        };
+        const name = dupeZ(item.?, &saved_errno) orelse return false;
         defer allocator.free(name);
-        if (!safeSetenv(name.ptr, value)) {
-            saved_errno = errnoPtr().*;
-            return false;
-        }
+        if (!setEnvZ(name.ptr, value, &saved_errno)) return false;
     };
     if (!applyPamEnv(env, &saved_errno)) return false;
 
@@ -320,15 +265,9 @@ fn secureEnv(rule: *const common.Rule, context: *const common.Context, env: *con
         .{ .name = "SHELL", .value = if (context.target_shell.len != 0) context.target_shell else "/bin/sh" },
     };
     for (identity) |entry| {
-        const value = allocator.dupeSentinel(u8, entry.value, 0) catch {
-            saved_errno = c.ENOMEM;
-            return false;
-        };
+        const value = dupeZ(entry.value, &saved_errno) orelse return false;
         defer allocator.free(value);
-        if (!safeSetenv(entry.name, value.ptr)) {
-            saved_errno = errnoPtr().*;
-            return false;
-        }
+        if (!setEnvZ(entry.name, value.ptr, &saved_errno)) return false;
     }
     if (!applySetenv(rule, &setenv_values, &saved_errno)) return false;
     ok = true;
@@ -336,17 +275,7 @@ fn secureEnv(rule: *const common.Rule, context: *const common.Context, env: *con
 }
 
 fn writeExecStatus(fd: c_int, status: u8) void {
-    const bytes = @as([*]const u8, @ptrCast(&status))[0..1];
-    var written: usize = 0;
-    while (written < bytes.len) {
-        const count = c.write(fd, bytes.ptr + written, bytes.len - written);
-        if (count < 0) {
-            if (errnoPtr().* == c.EINTR) continue;
-            return;
-        }
-        if (count == 0) return;
-        written += @intCast(count);
-    }
+    common.writeAllFd(fd, &.{status}) catch {};
 }
 
 const ExecStatus = union(enum) {
@@ -355,10 +284,7 @@ const ExecStatus = union(enum) {
     protocol_failure,
 };
 
-/// The child writes a zero byte once it has finished all preparation and is
-/// about to call exec. If the pipe then closes with no byte at all, the child
-/// died before it ever tried to run the command: that is a protocol failure, not
-/// a successful start. A non-zero byte is an exec or setup failure status.
+// Child writes 0 right before exec (CLOEXEC closes the pipe on success), or a non-zero status on failure.
 fn readExecStatus(fd: c_int) ExecStatus {
     var value: u8 = undefined;
     const bytes: [*]u8 = @ptrCast(&value);
@@ -415,15 +341,12 @@ fn isScriptFd(fd: c_int) !bool {
     return count == magic.len and magic[0] == '#' and magic[1] == '!';
 }
 
-/// Only relaxed by the unit tests, which cannot create a root-owned file.
 const DigestPolicy = struct { require_root_owner: bool = true };
 
 fn verifyDigestFd(fd: c_int, expected: [32]u8, policy: DigestPolicy) !void {
     var st: c.struct_stat = undefined;
     if (c.fstat(fd, &st) != 0) return error.StatFailed;
-    if ((st.st_mode & c.S_IFMT) != c.S_IFREG) return error.NotRegularFile;
-    // The same descriptor is hashed and executed, so the pathname cannot be
-    // swapped in between; the bytes behind it still could be rewritten in place.
+    if (!common.isMode(st, c.S_IFREG)) return error.NotRegularFile;
     if (policy.require_root_owner) {
         if (st.st_uid != 0) return error.NotOwnedByRoot;
         if ((st.st_mode & (c.S_IWGRP | c.S_IWOTH)) != 0) return error.WritableByOthers;
@@ -489,7 +412,7 @@ test "trusted path traversal rejects symlinks and writable directories" {
     try std.testing.expectError(error.DirectoryWritableByOthers, openTrustedChildDirectory(dir, "trusted", c.getuid()));
     const script = std.posix.openat(dir, "script", .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true }, 0o700) catch return error.TestUnexpectedResult;
     defer _ = c.unlinkat(dir, "script", 0);
-    try writeAllFd(script, "#!/bin/sh\nexit 0\n");
+    try common.writeAllFd(script, "#!/bin/sh\nexit 0\n");
     _ = c.close(script);
     try std.testing.expectError(error.ScriptUnsupported, openTrustedFile(dir, "script", c.getuid()));
     if (c.symlinkat("script", dir, "script-link") != 0) return error.TestUnexpectedResult;
@@ -497,8 +420,6 @@ test "trusted path traversal rejects symlinks and writable directories" {
     try std.testing.expectError(error.OpenFailed, openTrustedFile(dir, "script-link", c.getuid()));
 }
 
-/// Traverse each directory relative to a verified descriptor, without following
-/// symlinks or trusting a path component writable by an unprivileged user.
 fn openTrustedDirectory(command: [*:0]const u8) !c_int {
     const path = std.mem.span(command);
     if (path.len == 0 or path[0] != '/') return error.NotAbsolutePath;
@@ -531,7 +452,7 @@ fn openTrustedFile(dir: c_int, name: []const u8, owner: c.uid_t) !c_int {
     errdefer _ = c.close(fd);
     var st: c.struct_stat = undefined;
     if (c.fstat(fd, &st) != 0) return error.StatFailed;
-    if ((st.st_mode & c.S_IFMT) != c.S_IFREG) return error.NotRegularFile;
+    if (!common.isMode(st, c.S_IFREG)) return error.NotRegularFile;
     if (st.st_uid != owner) return error.NotOwnedByRoot;
     if ((st.st_mode & (c.S_IWGRP | c.S_IWOTH)) != 0) return error.WritableByOthers;
     if (try isScriptFd(fd)) return error.ScriptUnsupported;
@@ -554,21 +475,16 @@ fn resolveExecFd(rule: *const common.Rule, command: [*:0]const u8) !c_int {
 
 const VerifiedCommand = struct { fd: c_int, script: bool };
 
-/// Opens the command that policy already approved and proves it is the same
-/// object the decision was made about. Without this the child would execve()
-/// the pathname again after the PAM conversation, so a symlink swapped during
-/// the password prompt would run something the policy never matched.
+// Open the policy-matched command and verify dev/ino hasn't changed since policy evaluation.
 fn openVerifiedCommand(context: *const common.Context, command: [*:0]const u8) !VerifiedCommand {
     const fd = std.posix.openat(std.posix.AT.FDCWD, std.mem.span(command), .{ .CLOEXEC = true }, 0) catch
         return error.OpenFailed;
     errdefer _ = c.close(fd);
     var st: c.struct_stat = undefined;
     if (c.fstat(fd, &st) != 0) return error.StatFailed;
-    if ((st.st_mode & c.S_IFMT) != c.S_IFREG) return error.NotRegularFile;
+    if (!common.isMode(st, c.S_IFREG)) return error.NotRegularFile;
     const expected = context.command_id orelse return error.CommandChanged;
     if (st.st_dev != expected.dev or st.st_ino != expected.ino) return error.CommandChanged;
-    // execveat(AT_EMPTY_PATH) cannot launch a script: the kernel has no pathname
-    // to pass to the interpreter. Scripts take the /proc/self/fd route instead.
     var magic: [2]u8 = undefined;
     const got = c.read(fd, &magic, magic.len);
     return .{ .fd = fd, .script = got == 2 and magic[0] == '#' and magic[1] == '!' };
@@ -580,56 +496,34 @@ fn verificationFailure(fds: *[2]c_int, err: anyerror) noreturn {
     c._exit(1);
 }
 
-/// An explicit policy value is authoritative; otherwise use the fixed default.
 fn effectiveUmask(configured: ?u16) u16 {
     return configured orelse 0o022;
 }
 
-fn writeAllFd(fd: c_int, bytes: []const u8) !void {
-    var written: usize = 0;
-    while (written < bytes.len) {
-        const n = c.write(fd, bytes[written..].ptr, bytes.len - written);
-        if (n < 0) {
-            if (errnoPtr().* == c.EINTR) continue;
-            return error.WriteFailed;
-        }
-        if (n == 0) return error.WriteFailed;
-        written += @intCast(n);
-    }
-}
-
-/// Runs before privileges are dropped, because the slave device belongs to the
-/// caller.
+// Runs before dropping privileges because the slave pty is owned by the caller.
 fn attachPty(pty: *const Pty, fds: *[2]c_int) void {
-    if (c.setsid() == -1) childFail(fds, errnoPtr().*, "setsid");
+    if (c.setsid() == -1) childFail(fds, std.c._errno().*, "setsid");
     const slave = std.posix.openat(std.posix.AT.FDCWD, pty.slaveName(), .{ .ACCMODE = .RDWR }, 0) catch
-        childFail(fds, errnoPtr().*, "open pty");
-    // Redundant on Linux, required elsewhere.
+        childFail(fds, std.c._errno().*, "open pty");
     _ = c.ioctl(slave, c.TIOCSCTTY, @as(c_int, 0));
     if (c.dup2(slave, 0) == -1 or c.dup2(slave, 1) == -1 or c.dup2(slave, 2) == -1)
-        childFail(fds, errnoPtr().*, "dup2");
+        childFail(fds, std.c._errno().*, "dup2");
     if (slave > 2) _ = c.close(slave);
 }
 
-/// Copies what is still buffered on the master once the command has exited. A
-/// background process may keep writing, so the drain is bounded.
 fn drainPty(pty: *Pty, terminal_fd: c_int) void {
     var buffer: [4096]u8 = undefined;
     var watch = [_]c.struct_pollfd{.{ .fd = pty.master, .events = c.POLLIN, .revents = 0 }};
-    var rounds: usize = 0;
-    while (rounds < 256) : (rounds += 1) {
+    for (0..256) |_| {
         if (c.poll(&watch, 1, 0) <= 0 or watch[0].revents == 0) return;
         const count = c.read(pty.master, &buffer, buffer.len);
         if (count <= 0) return;
-        writeAllFd(terminal_fd, buffer[0..@intCast(count)]) catch return;
+        common.writeAllFd(terminal_fd, buffer[0..@intCast(count)]) catch return;
     }
 }
 
-/// How often the relay checks whether the command itself has exited.
 const relay_exit_check_ms: c_int = 200;
 
-/// Runs until the command has exited or its side of the terminal is gone. A
-/// background process that keeps the slave open does not keep elev waiting.
 fn relayPty(pty: *Pty, terminal_fd: c_int, pid: c.pid_t) void {
     var buffer: [4096]u8 = undefined;
     var watch = [_]c.struct_pollfd{
@@ -644,7 +538,7 @@ fn relayPty(pty: *Pty, terminal_fd: c_int, pid: c.pid_t) void {
         const ready = c.poll(&watch, 2, relay_exit_check_ms);
         if (ready == 0) continue;
         if (ready < 0) {
-            if (errnoPtr().* != c.EINTR) return;
+            if (std.c._errno().* != c.EINTR) return;
             if (common.signals.taken()) |signo| {
                 if (signo == .WINCH) pty.syncSize(terminal_fd);
             }
@@ -653,41 +547,29 @@ fn relayPty(pty: *Pty, terminal_fd: c_int, pid: c.pid_t) void {
         if (watch[0].revents != 0) {
             const count = c.read(terminal_fd, &buffer, buffer.len);
             if (count > 0) {
-                writeAllFd(pty.master, buffer[0..@intCast(count)]) catch return;
-            } else if (count == 0 or (errnoPtr().* != c.EINTR and errnoPtr().* != c.EAGAIN)) {
-                // The caller's input ended; keep relaying the command's output.
+                common.writeAllFd(pty.master, buffer[0..@intCast(count)]) catch return;
+            } else if (count == 0 or (std.c._errno().* != c.EINTR and std.c._errno().* != c.EAGAIN)) {
                 watch[0].fd = -1;
             }
         }
         if (watch[1].revents != 0) {
             const count = c.read(pty.master, &buffer, buffer.len);
             if (count > 0) {
-                writeAllFd(terminal_fd, buffer[0..@intCast(count)]) catch return;
-            } else if (count == 0 or (errnoPtr().* != c.EINTR and errnoPtr().* != c.EAGAIN)) {
-                // EOF, or EIO once the last slave descriptor is closed.
+                common.writeAllFd(terminal_fd, buffer[0..@intCast(count)]) catch return;
+            } else if (count == 0 or (std.c._errno().* != c.EINTR and std.c._errno().* != c.EAGAIN)) {
                 return;
             }
         }
     }
 }
 
-fn stdioIsTerminal(io: std.Io) bool {
-    return (std.Io.File.stdin().isTty(io) catch false) and
-        (std.Io.File.stdout().isTty(io) catch false) and
-        (std.Io.File.stderr().isTty(io) catch false);
-}
-
-/// Running as a different, unprivileged account. That process must not keep the
-/// caller's terminal as its controlling terminal, or it could push input into
-/// the caller's (more privileged) shell with TIOCSTI. It is isolated even
-/// without the pty option.
+// Target is a different non-root user: isolate its tty to prevent TIOCSTI injection.
 fn lowersPrivilege(context: *const common.Context) bool {
     return context.target_uid != 0 and context.target_uid != context.uid;
 }
 
 fn ptyModeAllowed(controlling_terminal: bool, all_terminal: bool, any_terminal: bool) bool {
-    if (controlling_terminal) return all_terminal;
-    return !any_terminal;
+    return if (controlling_terminal) all_terminal else !any_terminal;
 }
 
 test "pty isolation rejects redirections when a terminal is present" {
@@ -700,8 +582,6 @@ test "pty isolation rejects redirections when a terminal is present" {
 
 const FdSpan = struct { first: i64, last: i64 };
 
-/// Kept separate from the closing itself so the arithmetic can be tested without
-/// closing the test runner's own descriptors.
 fn inheritedSpans(keep_first: c_int, keep_second: c_int) [3]?FdSpan {
     var keep = [_]c_int{ keep_first, keep_second };
     if (keep[0] > keep[1]) std.mem.swap(c_int, &keep[0], &keep[1]);
@@ -720,8 +600,6 @@ fn inheritedSpans(keep_first: c_int, keep_second: c_int) [3]?FdSpan {
     return spans;
 }
 
-/// Close every descriptor the caller may have left open, keeping only the two
-/// elev still needs. Startup guarantees 0, 1 and 2 are open.
 fn closeInheritedFds(keep_first: c_int, keep_second: c_int) void {
     for (inheritedSpans(keep_first, keep_second)) |span_opt| {
         if (span_opt) |span| closeSpan(span.first, span.last);
@@ -732,10 +610,7 @@ fn runChild(context: *const common.Context, rule: *const common.Rule, env: *cons
     _ = c.close(fds[0]);
     if (pty) |device| {
         attachPty(device, fds);
-    } else if ((rule.pty or lowersPrivilege(context)) and c.setsid() == -1) childFail(fds, errnoPtr().*, "setsid");
-    // Every absolute command is executed through a descriptor opened here, while
-    // the child still has the privilege to open it and before any caller-controlled
-    // delay, so the file that runs is the file policy matched.
+    } else if ((rule.pty or lowersPrivilege(context)) and c.setsid() == -1) childFail(fds, std.c._errno().*, "setsid");
     var exec_script = false;
     const exec_fd = if (rule.digest != null or rule.safeowner)
         resolveExecFd(rule, command) catch |err| verificationFailure(fds, err)
@@ -743,29 +618,21 @@ fn runChild(context: *const common.Context, rule: *const common.Rule, env: *cons
         const verified = openVerifiedCommand(context, command) catch |err| verificationFailure(fds, err);
         exec_script = verified.script;
         break :blk verified.fd;
-    } else
-        -1;
-    if (c.initgroups(target_name, context.target_gid) != 0) childFail(fds, errnoPtr().*, "initgroups");
-    if (c.setgid(context.target_gid) != 0) childFail(fds, errnoPtr().*, "setgid");
-    if (c.setuid(context.target_uid) != 0) childFail(fds, errnoPtr().*, "setuid");
+    } else -1;
+    if (c.initgroups(target_name, context.target_gid) != 0) childFail(fds, std.c._errno().*, "initgroups");
+    if (c.setgid(context.target_gid) != 0) childFail(fds, std.c._errno().*, "setgid");
+    if (c.setuid(context.target_uid) != 0) childFail(fds, std.c._errno().*, "setuid");
     _ = c.umask(@intCast(effectiveUmask(rule.umask)));
-    if (!secureEnv(rule, context, env)) childFail(fds, errnoPtr().*, "secure_env");
+    if (!secureEnv(rule, context, env)) childFail(fds, std.c._errno().*, "secure_env");
     if (home) |directory| {
-        // Entered with the target's own privileges, so an unreachable home is the
-        // target's problem rather than a way to land somewhere else.
-        if (c.chdir(directory) != 0) childFail(fds, errnoPtr().*, "chdir");
+        if (c.chdir(directory) != 0) childFail(fds, std.c._errno().*, "chdir");
     }
     closeInheritedFds(fds[1], exec_fd);
-    // Tell the parent that setup is complete and exec is being attempted. The
-    // write end is close-on-exec, so a successful exec closes it without another
-    // byte; the parent treats an empty pipe as a pre-exec failure instead.
     writeExecStatus(fds[1], 0);
     if (exec_fd >= 0) {
         if (builtin.target.os.tag == .linux) {
             if (exec_script) {
-                // A script needs a pathname for its interpreter. Keep the verified
-                // descriptor open across exec and name it through /proc, so the
-                // bytes that run are still the ones fstat approved.
+                // Scripts need a path for the interpreter; keep exec_fd open and exec via /proc/self/fd.
                 _ = c.fcntl(exec_fd, c.F_SETFD, @as(c_int, 0));
                 var path_buf: [64]u8 = undefined;
                 if (std.mem.printSentinel(&path_buf, "/proc/self/fd/{d}", .{exec_fd}, 0)) |path| {
@@ -784,12 +651,10 @@ fn runChild(context: *const common.Context, rule: *const common.Rule, env: *cons
     } else if (std.mem.indexOfScalar(u8, std.mem.span(command), '/') != null) {
         _ = c.execve(command, argv, environ);
     } else {
-        // A bare name is left unresolved only when it is not in the fixed system
-        // path. It is not searched for anywhere else, in particular not in a
-        // PATH that keepenv or setenv may have supplied.
-        errnoPtr().* = c.ENOENT;
+        // Unresolved bare name: never search a caller/policy PATH.
+        std.c._errno().* = c.ENOENT;
     }
-    const err = errnoPtr().*;
+    const err = std.c._errno().*;
     const status: u8 = if (err == c.ENOENT or err == c.ENOTDIR) 127 else if (err == c.EACCES or err == c.EPERM or err == c.EISDIR) 126 else 125;
     writeExecStatus(fds[1], status);
     _ = dprintf(c.STDERR_FILENO, "elev: exec failed: %s\n", command);
@@ -802,28 +667,23 @@ fn waitStatus(status: u32) c_int {
     return 1;
 }
 
-/// True once the child has exited, without reaping it.
 fn childExited(pid: c.pid_t) bool {
     var info: c.siginfo_t = std.mem.zeroes(c.siginfo_t);
     if (c.waitid(c.P_PID, @intCast(pid), &info, c.WEXITED | c.WNOHANG | c.WNOWAIT) != 0)
-        return errnoPtr().* == c.ECHILD;
+        return std.c._errno().* == c.ECHILD;
     return info.si_signo != 0;
 }
 
-/// Waits for the exit first without reaping: while the child is a zombie its pid
-/// cannot be reused, so a signal elev forwards in the meantime (with its root
-/// privilege) cannot reach an unrelated process. Forwarding is switched off
-/// before the pid is released.
+// Wait with WNOWAIT first and disable signal forwarding before reaping so the PID cannot be recycled mid-signal.
 fn waitChild(pid: c.pid_t) ?c_int {
     var info: c.siginfo_t = undefined;
     while (c.waitid(c.P_PID, @intCast(pid), &info, c.WEXITED | c.WNOWAIT) == -1) {
-        if (errnoPtr().* != c.EINTR) break;
+        if (std.c._errno().* != c.EINTR) break;
     }
     common.signals.forwardTo(0);
     var status: c_int = undefined;
     while (c.waitpid(pid, &status, 0) == -1) {
-        // Keep waiting, so the terminal is restored only after the command is gone.
-        if (errnoPtr().* == c.EINTR) continue;
+        if (std.c._errno().* == c.EINTR) continue;
         return null;
     }
     return waitStatus(@bitCast(status));
@@ -835,7 +695,6 @@ fn shouldLogSuccess(rule: *const common.Rule) bool {
     return !rule.nolog;
 }
 
-/// A login shell is told so through its own name, as the convention requires.
 fn loginArgv0(allocator: std.mem.Allocator, path: []const u8) ![:0]u8 {
     const slash = std.mem.lastIndexOfScalar(u8, path, '/');
     const base = if (slash) |index| path[index + 1 ..] else path;
@@ -856,7 +715,6 @@ pub fn run(io: std.Io, allocator: std.mem.Allocator, context: *const common.Cont
         argv.append(allocator, z.ptr) catch return error.OutOfMemory;
     }
     argv.append(allocator, null) catch return error.OutOfMemory;
-    // The path to execute is kept apart from argv[0], which a login shell renames.
     const command = allocator.dupeSentinel(u8, context.command[0], 0) catch return error.OutOfMemory;
     defer allocator.free(command);
     if (context.login) {
@@ -882,28 +740,23 @@ pub fn run(io: std.Io, allocator: std.mem.Allocator, context: *const common.Cont
     defer env.deinit();
     var terminal = Terminal{};
     terminal.save(io);
-    var pty: ?Pty = null;
-    defer if (pty) |*device| device.close();
-    const all_terminal = stdioIsTerminal(io);
-    const any_terminal = (std.Io.File.stdin().isTty(io) catch false) or
-        (std.Io.File.stdout().isTty(io) catch false) or
-        (std.Io.File.stderr().isTty(io) catch false);
-    if (rule.pty and !ptyModeAllowed(terminal.saved, all_terminal, any_terminal)) {
+    errdefer {
         session.deinit();
         terminal.restore(context);
-        return error.PtyFailed;
     }
+    var pty: ?Pty = null;
+    defer if (pty) |*device| device.close();
+
+    const in_tty = std.Io.File.stdin().isTty(io) catch false;
+    const out_tty = std.Io.File.stdout().isTty(io) catch false;
+    const err_tty = std.Io.File.stderr().isTty(io) catch false;
+    const all_terminal = in_tty and out_tty and err_tty;
+    const any_terminal = in_tty or out_tty or err_tty;
+    if (rule.pty and !ptyModeAllowed(terminal.saved, all_terminal, any_terminal)) return error.PtyFailed;
     if (rule.pty and terminal.saved) {
         pty = Pty.open(terminal.fd);
-        if (pty == null or !terminal.makeRaw()) {
-            session.deinit();
-            terminal.restore(context);
-            return error.PtyFailed;
-        }
+        if (pty == null or !terminal.makeRaw()) return error.PtyFailed;
     } else if (lowersPrivilege(context) and terminal.saved and all_terminal) {
-        // Automatic isolation: a private pty when every stream is the terminal.
-        // Otherwise the child only gets a new session (runChild), which already
-        // takes the caller's terminal away as its controlling terminal.
         pty = Pty.open(terminal.fd);
         if (pty) |*device| {
             if (!terminal.makeRaw()) {
@@ -913,21 +766,13 @@ pub fn run(io: std.Io, allocator: std.mem.Allocator, context: *const common.Cont
         }
     }
     const watched = if (pty == null) &common.signals.on_wait else &common.signals.on_wait_pty;
-    var fds = pipeCloexec() catch {
-        session.deinit();
-        terminal.restore(context);
-        return error.PipeFailed;
-    };
-    // Until the command has been reaped, a terminating signal must not kill elev
-    // outright: the terminal state and the PAM session belong to it.
+    var fds = pipeCloexec() catch return error.PipeFailed;
     common.signals.watch(watched);
     const pid = c.fork();
     if (pid == -1) {
         common.signals.unwatch(watched);
         _ = c.close(fds[0]);
         _ = c.close(fds[1]);
-        session.deinit();
-        terminal.restore(context);
         return error.ForkFailed;
     }
     if (pid == 0) runChild(context, rule, &env, &fds, argv.items.ptr, command.ptr, target_name.ptr, if (home) |value| value.ptr else null, if (pty) |*device| device else null);
@@ -974,7 +819,7 @@ pub fn run(io: std.Io, allocator: std.mem.Allocator, context: *const common.Cont
             .target = context.target_name,
             .tty = tty,
             .command = context.command,
-            .detail = std.mem.span(c.strerror(errnoPtr().*)),
+            .detail = std.mem.span(c.strerror(std.c._errno().*)),
         });
         break :wait_failed 1;
     };
@@ -998,13 +843,13 @@ test "a pseudo terminal carries bytes in both directions and tracks its size" {
     state.lflag.ICANON = false;
     try common.terminalSet(slave, .FLUSH, state);
 
-    try writeAllFd(pty.master, "abc");
+    try common.writeAllFd(pty.master, "abc");
     var buffer: [16]u8 = undefined;
     const read_in = try std.posix.read(slave, &buffer);
     try std.testing.expect(read_in > 0);
     try std.testing.expectEqualStrings("abc", buffer[0..read_in]);
 
-    try writeAllFd(slave, "xy");
+    try common.writeAllFd(slave, "xy");
     const read_out = try std.posix.read(pty.master, &buffer);
     try std.testing.expect(read_out > 0);
     try std.testing.expectEqualStrings("xy", buffer[0..read_out]);
@@ -1044,7 +889,7 @@ test "digest verification hashes an opened descriptor and rejects scripts" {
     defer allocator.free(path_z);
     const fd = try std.posix.openat(std.posix.AT.FDCWD, path, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .CLOEXEC = true }, 0o700);
     defer _ = c.close(fd);
-    try writeAllFd(fd, "binary contents");
+    try common.writeAllFd(fd, "binary contents");
     const expected = try hashFd(fd);
     const relaxed = DigestPolicy{ .require_root_owner = false };
     try verifyDigestFd(fd, expected, relaxed);
@@ -1052,16 +897,13 @@ test "digest verification hashes an opened descriptor and rejects scripts" {
     wrong[0] ^= 1;
     try std.testing.expectError(error.DigestMismatch, verifyDigestFd(fd, wrong, relaxed));
 
-    // A file the caller can rewrite in place is never trusted, whatever it hashes
-    // to: the bytes could change between the digest and the exec. A root-run test
-    // owns its own temporary file, so this case only exists for other users.
     if (c.geteuid() != 0) {
         try std.testing.expectError(error.NotOwnedByRoot, verifyDigestFd(fd, expected, .{}));
         try std.testing.expectError(error.NotOwnedByRoot, openDigestCommand(path_z.ptr, expected));
     }
 
     if (c.ftruncate(fd, 0) != 0 or c.lseek(fd, 0, c.SEEK_SET) == -1) return error.TestUnexpectedResult;
-    try writeAllFd(fd, "#!/bin/sh\nexit 0\n");
+    try common.writeAllFd(fd, "#!/bin/sh\nexit 0\n");
     const script_digest = try hashFd(fd);
     try std.testing.expectError(error.ScriptUnsupported, verifyDigestFd(fd, script_digest, relaxed));
 }
@@ -1134,9 +976,6 @@ test "safeowner accepts a root owned command and refuses a caller owned path" {
     defer allocator.free(path);
     const fd = try std.posix.openat(std.posix.AT.FDCWD, path, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .CLOEXEC = true }, 0o700);
     _ = c.close(fd);
-    // The containing directory belongs to the caller, so the command could be
-    // swapped after any check on the file itself. When the test itself runs as
-    // root the temporary directory is root-owned, so only the path check applies.
     if (c.geteuid() != 0) {
         try std.testing.expectError(error.DirectoryNotOwnedByRoot, openTrustedCommand(path.ptr));
         try std.testing.expectError(error.DirectoryNotOwnedByRoot, openTrustedDirectory(path.ptr));
@@ -1153,27 +992,23 @@ test "safeowner and digest are resolved from the rule" {
 }
 
 test "exec status pipe distinguishes a missing marker, failure, and success" {
-    // EOF with no byte at all: the child died before it tried to exec.
     var fds = try pipeCloexec();
     _ = c.close(fds[1]);
     try std.testing.expect(readExecStatus(fds[0]) == .protocol_failure);
     _ = c.close(fds[0]);
 
-    // A status without the marker: setup failed before the exec attempt.
     fds = try pipeCloexec();
     writeExecStatus(fds[1], 127);
     _ = c.close(fds[1]);
     try std.testing.expectEqual(@as(u8, 127), readExecStatus(fds[0]).failed);
     _ = c.close(fds[0]);
 
-    // Marker followed by EOF: exec was reached and the close-on-exec pipe closed.
     fds = try pipeCloexec();
     writeExecStatus(fds[1], 0);
     _ = c.close(fds[1]);
     try std.testing.expect(readExecStatus(fds[0]) == .succeeded);
     _ = c.close(fds[0]);
 
-    // Marker followed by a status: the exec itself failed.
     fds = try pipeCloexec();
     writeExecStatus(fds[1], 0);
     writeExecStatus(fds[1], 126);

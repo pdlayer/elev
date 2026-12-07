@@ -47,6 +47,5 @@ package() {
 	install -Dm644 elev.pam "$pkgdir/etc/pam.d/elev"
 	install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 
-	# /run/elev is not shipped: it lives on a tmpfs, and elev creates it with mode
-	# 0700 root on first use.
+	# /run/elev lives on tmpfs and is created by elev (0700 root) on first use.
 }

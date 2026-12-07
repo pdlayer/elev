@@ -36,8 +36,7 @@ const CliError = error{
     OutOfMemory,
 };
 
-/// A closed standard descriptor would be taken by the next file elev opens, and
-/// diagnostics or a PAM prompt would be written into that file.
+// Ensure fds 0..2 are open so later opens cannot take a standard descriptor.
 fn ensureStdFds() bool {
     for ([_]std.posix.fd_t{ 0, 1, 2 }) |fd| {
         if (std.c.fcntl(fd, std.posix.F.GETFD) != -1) continue;
@@ -87,8 +86,6 @@ pub fn main(init: std.process.Init) !void {
         try writeAll(init.io, std.Io.File.stderr(), "elev: getpwuid\n");
         std.process.exit(1);
     };
-    // getpwuid and getpwnam share one static result buffer, so copy the name
-    // before the target user, the groups, or the policy file can overwrite it.
     const current_user = allocator.dupe(u8, std.mem.span(current.*.pw_name)) catch {
         try writeAll(init.io, std.Io.File.stderr(), "elev: calloc\n");
         std.process.exit(1);
@@ -96,16 +93,14 @@ pub fn main(init: std.process.Init) !void {
     defer allocator.free(current_user);
     var tty_buf: [common.max_path]u8 = undefined;
     const tty = common.audit.ttyName(&tty_buf);
-    if (options.reset_timestamp) pam.resetPersistence(init.io, allocator, current_user) catch |err| {
+    if (options.reset_timestamp) pam.resetPersistence(allocator, current_user) catch |err| {
         writeAll(init.io, std.Io.File.stderr(), switch (err) {
             error.NoTerminal => "elev: -k: no controlling terminal to identify cached authentication\n",
             else => "elev: -k: could not remove cached authentication\n",
         }) catch {};
         std.process.exit(1);
     };
-    if (options.reset_all_timestamps) pam.resetAllPersistence(init.io, allocator, current_user) catch std.process.exit(1);
-    // The timestamp reset is a privileged action, so it runs before --check
-    // gives the setuid privilege up. A bare reset still exits here.
+    if (options.reset_all_timestamps) pam.resetAllPersistence(allocator, current_user) catch std.process.exit(1);
     if ((options.reset_timestamp or options.reset_all_timestamps) and options.command.len == 0 and !options.check) return;
     if (options.check) std.process.exit(try runCheck(init.io, allocator, &options));
     if (options.list) std.process.exit(try runList(init.io, allocator, &options));
@@ -169,53 +164,21 @@ pub fn main(init: std.process.Init) !void {
     var scope_buffer: [17]u8 = undefined;
     const scope = pam.buildCacheScope(scope_data, &scope_buffer);
     var session = pam.authenticate(init.io, allocator, context.user, context.target_name, scope, scope_data, match.nopass, match.persist, options.non_interactive) catch |err| {
-        const stderr = std.Io.File.stderr();
-        switch (err) {
-            error.PasswordRequired => {
-                common.audit.record(.{
-                    .kind = "password required",
-                    .user = context.user,
-                    .target = context.target_name,
-                    .tty = tty,
-                    .command = context.command,
-                    .detail = rule_detail,
-                });
-                try writeAll(init.io, stderr, "elev: a password is required\n");
-            },
-            error.TerminalRequired => {
-                common.audit.record(.{
-                    .kind = "terminal required",
-                    .user = context.user,
-                    .target = context.target_name,
-                    .tty = tty,
-                    .command = context.command,
-                    .detail = rule_detail,
-                });
-                try writeAll(init.io, stderr, "elev: a terminal is required to authenticate\n");
-            },
-            error.AuthenticationCoordinationFailed => {
-                common.audit.record(.{
-                    .kind = "auth coordination failed",
-                    .user = context.user,
-                    .target = context.target_name,
-                    .tty = tty,
-                    .command = context.command,
-                    .detail = rule_detail,
-                });
-                try writeAll(init.io, stderr, "elev: authentication coordination failed\n");
-            },
-            else => {
-                common.audit.record(.{
-                    .kind = "auth failed",
-                    .user = context.user,
-                    .target = context.target_name,
-                    .tty = tty,
-                    .command = context.command,
-                    .detail = rule_detail,
-                });
-                try writeAll(init.io, stderr, "elev: auth failed\n");
-            },
-        }
+        const info: struct { kind: []const u8, msg: []const u8 } = switch (err) {
+            error.PasswordRequired => .{ .kind = "password required", .msg = "elev: a password is required\n" },
+            error.TerminalRequired => .{ .kind = "terminal required", .msg = "elev: a terminal is required to authenticate\n" },
+            error.AuthenticationCoordinationFailed => .{ .kind = "auth coordination failed", .msg = "elev: authentication coordination failed\n" },
+            else => .{ .kind = "auth failed", .msg = "elev: auth failed\n" },
+        };
+        common.audit.record(.{
+            .kind = info.kind,
+            .user = context.user,
+            .target = context.target_name,
+            .tty = tty,
+            .command = context.command,
+            .detail = rule_detail,
+        });
+        try writeAll(init.io, std.Io.File.stderr(), info.msg);
         std.process.exit(1);
     };
     defer session.deinit();
@@ -232,12 +195,8 @@ pub fn main(init: std.process.Init) !void {
     std.process.exit(@intCast(status));
 }
 
-/// --check performs no privileged action, so it gives up the setuid privilege
-/// first: the policy file is then read as the caller, and a diagnostic quoting a
-/// file the caller cannot read is impossible.
 fn dropPrivileges() bool {
-    if (c.setgid(c.getgid()) != 0) return false;
-    if (c.setuid(c.getuid()) != 0) return false;
+    if (c.setgid(c.getgid()) != 0 or c.setuid(c.getuid()) != 0) return false;
     return c.getuid() == c.geteuid() and c.getgid() == c.getegid();
 }
 
@@ -248,8 +207,6 @@ fn runCheck(io: std.Io, allocator: std.mem.Allocator, options: *const Options) !
         try writeAll(io, stderr, "elev: could not drop privileges\n");
         return 1;
     }
-    // Ownership and permissions only decide whether the installed policy is
-    // usable, so they are checked where elev would read it.
     const installed = std.mem.eql(u8, options.check_path, common.config_path);
     var rules = (if (installed)
         config.parseConfig(allocator, options.check_path)
@@ -296,7 +253,6 @@ fn runCheck(io: std.Io, allocator: std.mem.Allocator, options: *const Options) !
     return if (match.rule_type == .deny) 1 else 0;
 }
 
-/// Escape arbitrary policy bytes so every rule occupies exactly one line.
 fn writeQuoted(writer: *std.Io.Writer, value: []const u8) !void {
     const hex = "0123456789abcdef";
     try writer.writeByte('"');
@@ -334,9 +290,6 @@ fn listMatches(rule: *const common.Rule, context: *const common.Context, filter_
 }
 
 fn runList(io: std.Io, allocator: std.mem.Allocator, options: *const Options) !u8 {
-    // Listing reads the policy, which may be root-only. Do it without the setuid
-    // privilege, like --check: a user who cannot read the file does not get its
-    // contents through elev.
     if (!dropPrivileges()) {
         try writeAll(io, std.Io.File.stderr(), "elev: could not drop privileges\n");
         return 1;
@@ -378,8 +331,7 @@ fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8) CliError!Op
 
     var result = Options{};
     errdefer result.deinit(allocator);
-    // Zero, not one: a second call in the same process has to reinitialize
-    // getopt's own bookkeeping, not just its index.
+    // Zero (not one) reinitializes glibc getopt's internal state across calls.
     c.optind = 0;
     if (@hasDecl(c, "optreset")) c.optreset = 1;
     c.opterr = 1;
@@ -435,7 +387,6 @@ fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8) CliError!Op
     result.command = args[@intCast(c.optind)..];
     if (result.list and (result.check or shell or login or result.reset_timestamp or
         result.reset_all_timestamps or result.non_interactive or result.command.len != 0)) return error.InvalidOption;
-    // A shell invocation supplies its own command, and --check only reads policy.
     if (result.mode != .command and result.command.len != 0) return error.UnexpectedCommand;
     if (result.command.len == 0 and result.mode == .command and !result.check and !result.list and
         !result.reset_timestamp and !result.reset_all_timestamps)
@@ -538,7 +489,6 @@ test "native CLI uses getopt grouping, attached arguments, and stops at command"
     try std.testing.expectEqualStrings("daemon", options.target_user);
     try std.testing.expectEqual(@as(usize, 2), options.command.len);
     try std.testing.expectEqualStrings("-n", options.command[1]);
-    // The option belongs to the command, not to elev.
     try std.testing.expect(!options.non_interactive);
 }
 
@@ -595,7 +545,6 @@ test "check takes an optional path and an optional command" {
     try std.testing.expectEqualStrings("/tmp/draft", with_command.check_path);
     try std.testing.expectEqual(@as(usize, 1), with_command.command.len);
 
-    // An optional argument to a short option has to be attached.
     var attached = try parseArgs(allocator, &[_][]const u8{ "elev", "-C/tmp/draft" });
     defer attached.deinit(allocator);
     try std.testing.expectEqualStrings("/tmp/draft", attached.check_path);

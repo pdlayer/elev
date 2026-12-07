@@ -58,8 +58,7 @@
           group = "root";
           setuid = true;
         };
-        # Without a PAM service NixOS has no /etc/pam.d/elev and every
-        # authentication falls through to the deny-all "other" service.
+        # Register a PAM service so NixOS does not fall through to the deny-all "other" service.
         security.pam.services.elev = { };
       };
     };

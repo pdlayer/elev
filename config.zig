@@ -103,14 +103,11 @@ pub fn parseDuration(value: []const u8) ParseError!i64 {
     return std.math.mul(i64, number, multiplier) catch error.InvalidDuration;
 }
 
-/// Only octal digits are accepted, so a decimal-looking value cannot mean
-/// something other than it reads.
 pub fn parseUmask(value: []const u8) ParseError!u16 {
     if (value.len == 0 or value.len > 4) return error.InvalidUmask;
     for (value) |ch| if (ch < '0' or ch > '7') return error.InvalidUmask;
     const parsed = std.fmt.parseInt(u16, value, 8) catch return error.InvalidUmask;
-    if (parsed > 0o777) return error.InvalidUmask;
-    return parsed;
+    return if (parsed > 0o777) error.InvalidUmask else parsed;
 }
 
 fn canonicalizeUser(allocator: std.mem.Allocator, token: []const u8, diag: ?*Diagnostic) ParseError![]u8 {
@@ -268,9 +265,6 @@ fn parseRuleLineDiagnostic(allocator: std.mem.Allocator, line: []const u8, diag:
             const cmd = (tokens.next() catch return fail(diag, error.MissingCommand, null)) orelse
                 return fail(diag, error.MissingCommand, null);
             if (cmd.len == 0 or cmd[0] != '/') return fail(diag, error.AbsolutePathRequired, cmd);
-            // Store the canonical spelling: policy compares argv[0] after the same
-            // normalisation, so "/usr//bin/rm/" must not become a rule that can
-            // never match (which would silently disable a deny).
             rule.cmd = try common.canonicalizeAbsolute(allocator, cmd);
             while (tokens.next() catch return fail(diag, error.UnterminatedToken, null)) |arg| {
                 if (std.mem.eql(u8, arg, "denycmd")) return fail(diag, error.UnexpectedToken, arg);
@@ -284,7 +278,6 @@ fn parseRuleLineDiagnostic(allocator: std.mem.Allocator, line: []const u8, diag:
                     return rule;
                 }
                 if (rule.argc == common.max_argc) return fail(diag, error.TooManyArguments, null);
-                // Must be the last matcher; a literal "..." is written "\...".
                 if (std.mem.eql(u8, arg, "...")) {
                     if (rule.trailing) return fail(diag, error.DuplicateTrailing, null);
                     rule.trailing = true;
@@ -303,8 +296,6 @@ fn parseRuleLineDiagnostic(allocator: std.mem.Allocator, line: []const u8, diag:
             if (rule.deny_cmd != null) return fail(diag, error.DuplicateDenyCommand, null);
             const denied = (tokens.next() catch return fail(diag, error.MissingDenyCommand, null)) orelse
                 return fail(diag, error.MissingDenyCommand, null);
-            // The invoked command is resolved to an absolute path before policy is
-            // consulted, so a relative denycmd could never match.
             if (denied.len == 0 or denied[0] != '/') return fail(diag, error.AbsolutePathRequired, denied);
             rule.deny_cmd = try common.canonicalizeAbsolute(allocator, denied);
         } else {
@@ -339,8 +330,12 @@ fn fatal(comptime fmt: []const u8, args: anytype) ConfigError {
     return error.ReportedFatal;
 }
 
-fn isMode(st: c.struct_stat, kind: c.mode_t) bool {
-    return (st.st_mode & c.S_IFMT) == kind;
+fn checkFileKind(st: c.struct_stat, path: []const u8, final: bool) ConfigError!void {
+    if (final) {
+        if (!common.isMode(st, c.S_IFREG)) return fatal("config: not a regular file: {s}", .{path});
+    } else if (!common.isMode(st, c.S_IFDIR)) {
+        return fatal("config directory: not a directory: {s}", .{path});
+    }
 }
 
 fn validateSecureFd(fd: c_int, path: []const u8, final: bool) ConfigError!void {
@@ -348,26 +343,18 @@ fn validateSecureFd(fd: c_int, path: []const u8, final: bool) ConfigError!void {
     if (c.fstat(fd, &st) != 0) return fatal("fstat: {s}: {s}", .{ path, errnoText() });
     if (st.st_uid != 0 or (st.st_mode & (c.S_IWGRP | c.S_IWOTH)) != 0)
         return fatal("config: insecure ownership or permissions: {s}", .{path});
-    if (final) {
-        if (!isMode(st, c.S_IFREG)) return fatal("config: not a regular file: {s}", .{path});
-    } else if (!isMode(st, c.S_IFDIR)) {
-        return fatal("config directory: not a directory: {s}", .{path});
-    }
+    try checkFileKind(st, path, final);
 }
 
 fn validateOpenedIdentity(fd: c_int, path: []const u8, path_z: [*:0]const u8, final: bool) ConfigError!void {
     var lst: c.struct_stat = undefined;
     var fst: c.struct_stat = undefined;
     if (c.lstat(path_z, &lst) != 0) return fatal("lstat: {s}: {s}", .{ path, errnoText() });
-    if (isMode(lst, c.S_IFLNK)) return fatal("security: symbolic links are not allowed: {s}", .{path});
+    if (common.isMode(lst, c.S_IFLNK)) return fatal("security: symbolic links are not allowed: {s}", .{path});
     if (c.fstat(fd, &fst) != 0) return fatal("fstat: {s}: {s}", .{ path, errnoText() });
     if (lst.st_dev != fst.st_dev or lst.st_ino != fst.st_ino)
         return fatal("security: path changed while opening: {s}", .{path});
-    if (final) {
-        if (!isMode(lst, c.S_IFREG)) return fatal("config: not a regular file: {s}", .{path});
-    } else if (!isMode(lst, c.S_IFDIR)) {
-        return fatal("config directory: not a directory: {s}", .{path});
-    }
+    try checkFileKind(lst, path, final);
 }
 
 fn openSecureComponent(allocator: std.mem.Allocator, dirfd: c_int, name: []const u8, path: []const u8, final: bool) ConfigError!c_int {
@@ -423,9 +410,7 @@ fn parseDigest(value: []const u8) ParseError![32]u8 {
     return result;
 }
 
-/// The policy may be unreadable for the caller. When elev parses it with its
-/// privilege, a diagnostic names only the line and the kind of error, never a
-/// value copied from the file.
+// Privileged parsing uses `.redacted` so diagnostics never leak policy contents.
 pub const Diagnostics = enum { full, redacted };
 
 fn reportParseError(lineno: usize, diag_in: Diagnostic, mode: Diagnostics) void {
@@ -479,7 +464,6 @@ pub fn parseConfig(allocator: std.mem.Allocator, path: []const u8) ConfigError!R
     return parseConfigWith(allocator, path, .full);
 }
 
-/// For the privileged path: diagnostics carry no bytes from the policy file.
 pub fn parseConfigRedacted(allocator: std.mem.Allocator, path: []const u8) ConfigError!RuleList {
     return parseConfigWith(allocator, path, .redacted);
 }
@@ -490,8 +474,6 @@ fn parseConfigWith(allocator: std.mem.Allocator, path: []const u8, mode: Diagnos
     return readAndParse(allocator, fd, mode);
 }
 
-/// For --check, where the file is read with the caller's own privileges and the
-/// ownership rules that apply to the installed policy are not the question.
 pub fn parseUnprivileged(allocator: std.mem.Allocator, path: []const u8) ConfigError!RuleList {
     const path_z = allocator.dupeSentinel(u8, path, 0) catch return error.OutOfMemory;
     defer allocator.free(path_z);
@@ -543,7 +525,6 @@ fn parseRulesWith(allocator: std.mem.Allocator, contents: []const u8, mode: Diag
     return list;
 }
 
-/// Done once, up front, so rule matching stays free of filesystem access.
 pub fn resolveDenyIdentities(rules: *RuleList) void {
     for (rules.items.items) |*rule| {
         if (rule.deny_cmd) |denied| rule.deny_cmd_id = common.fileId(denied);
@@ -557,12 +538,9 @@ fn subjectExists(rule: *const common.Rule) bool {
     if (!rule.is_group and std.mem.eql(u8, rule.who, "*")) return true;
     var buf: [common.max_path]u8 = undefined;
     const name = std.mem.printSentinel(&buf, "{s}", .{rule.who}, 0) catch return false;
-    if (rule.is_group) return c.getgrnam(name.ptr) != null;
-    return c.getpwnam(name.ptr) != null;
+    return if (rule.is_group) c.getgrnam(name.ptr) != null else c.getpwnam(name.ptr) != null;
 }
 
-/// Problems that do not make the policy invalid but usually mean it does not
-/// say what its author intended. Reported by --check only. Returns the count.
 pub fn reportWarnings(rules: *const RuleList) usize {
     var count: usize = 0;
     for (rules.items.items, 0..) |*rule, index| {
@@ -609,27 +587,20 @@ pub fn reportWarnings(rules: *const RuleList) usize {
     return count;
 }
 
-/// Why a denial by command path may not hold. The payload is the line of the
-/// rule responsible (the rule's own line for a permit that carries denycmd).
 pub const DenialIssue = union(enum) {
     none,
     bypassable: usize,
     overridden: usize,
 };
 
-/// A denial by path only matters for subjects and targets it shares with a
-/// permit that allows any command; unrelated broad permits are not reported.
 pub fn pathDenialIssue(rules: *const RuleList, index: usize) DenialIssue {
     const items = rules.items.items;
     const rule = &items[index];
     const denied: []const u8 = blk: {
         if (rule.rule_type == .deny) break :blk rule.cmd orelse return .none;
-        // cmd and denycmd cannot share a rule; a permit for one program
-        // carries no denial.
         if (rule.cmd != null) return .none;
         break :blk rule.deny_cmd orelse return .none;
     };
-    // Last match wins: a later permit for any command decides instead.
     var later = items.len;
     while (later > index + 1) {
         later -= 1;
@@ -704,18 +675,11 @@ pub fn findMatchingRule(rules: *const RuleList, context: common.Context) ?*const
 }
 
 pub fn matchSubject(rule: *const common.Rule, context: *const common.Context) bool {
-    var user_match = !rule.is_group and (std.mem.eql(u8, rule.who, "*") or std.mem.eql(u8, rule.who, context.user));
-    if (rule.is_group) {
-        for (context.group_names) |group| {
-            if (group) |name| {
-                if (std.mem.eql(u8, name, rule.who)) {
-                    user_match = true;
-                    break;
-                }
-            }
-        }
+    if (!rule.is_group) return std.mem.eql(u8, rule.who, "*") or std.mem.eql(u8, rule.who, context.user);
+    for (context.group_names) |group| {
+        if (group) |name| if (std.mem.eql(u8, name, rule.who)) return true;
     }
-    return user_match;
+    return false;
 }
 
 pub fn matchRule(rule: *const common.Rule, context: *const common.Context) bool {
@@ -723,30 +687,20 @@ pub fn matchRule(rule: *const common.Rule, context: *const common.Context) bool 
     if (!std.mem.eql(u8, rule.as_user, "*") and !std.mem.eql(u8, rule.as_user, context.target_name)) return false;
     if (context.command.len == 0) return false;
     const invoked = context.command[0];
-    // A denial also fires for another name of the forbidden file; a permission
-    // still requires the exact configured path.
     if (rule.deny_cmd) |denied| {
-        if (std.mem.eql(u8, denied, invoked)) return false;
-        if (sameFile(rule.deny_cmd_id, context.command_id)) return false;
+        if (std.mem.eql(u8, denied, invoked) or sameFile(rule.deny_cmd_id, context.command_id)) return false;
     }
     if (rule.cmd) |cmd| {
-        var command_match = std.mem.eql(u8, cmd, invoked);
-        if (!command_match and rule.rule_type == .deny)
-            command_match = sameFile(rule.cmd_id, context.command_id);
+        const command_match = std.mem.eql(u8, cmd, invoked) or
+            (rule.rule_type == .deny and sameFile(rule.cmd_id, context.command_id));
         if (!command_match) return false;
-        // No argument matchers means "any arguments"; only an explicit list (or
-        // "...") constrains the tail.
         if (rule.argc != 0) {
-            if (rule.trailing) {
-                if (context.command.len < rule.argc + 1) return false;
-            } else {
-                if (context.command.len != rule.argc + 1) return false;
-            }
+            const valid_argc = if (rule.trailing) context.command.len >= rule.argc + 1 else context.command.len == rule.argc + 1;
+            if (!valid_argc) return false;
             for (rule.args[0..rule.argc], 0..) |argument_opt, index| {
                 const argument = argument_opt.?;
                 const value = context.command[index + 1];
-                // An absolute-path matcher names a location; a ".." component would
-                // let the argument step out of the directory the pattern describes.
+                // Reject ".." against absolute-path matchers to prevent directory escape.
                 if (argument.len != 0 and argument[0] == '/' and hasParentComponent(value)) return false;
                 if (!pattern.matches(argument, pattern.classify(argument), value)) return false;
             }
@@ -804,7 +758,6 @@ test "broad authorization does not special-case destructive operands" {
     var rule = (try parseRuleLine(allocator, "permit alice as root")).?;
     defer rule.deinit(allocator);
 
-    // Matching only: this command is never executed.
     const command = [_][]const u8{ "/usr/bin/rm", "-rf", "/" };
     const context = common.Context{ .user = "alice", .target_name = "root", .command = &command };
     try std.testing.expect(matchRule(&rule, &context));
@@ -962,7 +915,6 @@ test "trailing ellipsis accepts further arguments and only at the end" {
     try std.testing.expect(digested.trailing);
     try std.testing.expect(digested.digest != null);
 
-    // An escaped token is an ordinary literal argument, not the wildcard.
     var literal = (try parseRuleLine(allocator, "permit alice as root cmd /bin/x \\...")).?;
     defer literal.deinit(allocator);
     try std.testing.expect(!literal.trailing);
@@ -1056,7 +1008,6 @@ test "a denial recognizes another name for the same command file" {
     resolveDenyIdentities(&guarded);
     try std.testing.expect(findMatchingRule(&guarded, context) == null);
 
-    // A permission still requires the exact configured path.
     var strict = (try parseRuleLine(allocator, "permit alice as root cmd /bin/env")).?;
     defer strict.deinit(allocator);
     strict.cmd_id = linked;
