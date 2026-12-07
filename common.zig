@@ -50,7 +50,7 @@ pub fn terminalSet(fd: c_int, action: std.posix.TCSA, state: std.posix.termios) 
     }
 }
 
-pub const version = "2.0.0";
+pub const version = "2.0.1";
 pub const config_path = "/etc/elev/conf";
 pub const run_path = "/var/run/elev";
 pub const safe_path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
