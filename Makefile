@@ -13,8 +13,13 @@ DESTDIR ?=
 
 ZIG ?= zig
 OPTIMIZE ?= ReleaseSafe
+AUTH ?=
 ZIG_FLAGS ?=
 ZIG_ENV ?=
+
+ifneq ($(AUTH),)
+ZIG_FLAGS += -Dauth=$(AUTH)
+endif
 
 # Fall back to Zig's bundled musl when native libc detection fails (e.g. without GCC's crtbeginS.o).
 ifeq ($(filter clean uninstall,$(MAKECMDGOALS)),)
@@ -63,21 +68,22 @@ install: build
 	$(INSTALL_DATA) elev.zsh $(DESTDIR)$(ZSHCOMPDIR)/_elev
 	$(MKDIR) $(DESTDIR)$(FISHCOMPDIR)
 	$(INSTALL_DATA) elev.fish $(DESTDIR)$(FISHCOMPDIR)/elev.fish
-	$(MKDIR) $(DESTDIR)$(PAMDIR)
-	@# Keep an existing admin profile; otherwise pick Debian or default layout.
-	@if [ -f $(DESTDIR)$(PAMDIR)/elev ]; then \
-		echo "keeping existing $(DESTDIR)$(PAMDIR)/elev"; \
-	else \
-		profile='$(PAM_PROFILE)'; \
-		if [ -z "$$profile" ]; then \
-			if [ -f $(DESTDIR)$(PAMDIR)/common-auth ] && [ ! -f $(DESTDIR)$(PAMDIR)/system-auth ]; then \
-				profile=elev.pam.debian; \
-			else \
-				profile=elev.pam; \
+	@if [ "$(AUTH)" != "bsdauth" ] && [ "$(AUTH)" != "shadow" ]; then \
+		$(MKDIR) $(DESTDIR)$(PAMDIR); \
+		if [ -f $(DESTDIR)$(PAMDIR)/elev ]; then \
+			echo "keeping existing $(DESTDIR)$(PAMDIR)/elev"; \
+		else \
+			profile='$(PAM_PROFILE)'; \
+			if [ -z "$$profile" ]; then \
+				if [ -f $(DESTDIR)$(PAMDIR)/common-auth ] && [ ! -f $(DESTDIR)$(PAMDIR)/system-auth ]; then \
+					profile=elev.pam.debian; \
+				else \
+					profile=elev.pam; \
+				fi; \
 			fi; \
+			echo "$(INSTALL_DATA) $$profile $(DESTDIR)$(PAMDIR)/elev"; \
+			$(INSTALL_DATA) "$$profile" $(DESTDIR)$(PAMDIR)/elev; \
 		fi; \
-		echo "$(INSTALL_DATA) $$profile $(DESTDIR)$(PAMDIR)/elev"; \
-		$(INSTALL_DATA) "$$profile" $(DESTDIR)$(PAMDIR)/elev; \
 	fi
 	$(INSTALL) -d -m 700 $(DESTDIR)$(RUNTIME_DIR)
 

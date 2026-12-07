@@ -1,0 +1,126 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  linux-pam:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Install PAM development headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libpam0g-dev
+
+      - name: Check formatting
+        run: zig fmt --check *.zig
+
+      - name: Run unit tests (pam)
+        run: zig build test -Dauth=pam
+
+      - name: Build ReleaseSafe binary (pam)
+        run: zig build -Dauth=pam -Doptimize=ReleaseSafe
+
+      - name: Smoke test binary
+        run: |
+          ./zig-out/bin/elev --version
+          ./zig-out/bin/elev --help
+          printf 'permit root as root cmd /usr/bin/id\n' > /tmp/elev-ci.conf
+          ./zig-out/bin/elev --check=/tmp/elev-ci.conf
+
+  linux-shadow:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Run unit tests (shadow, x86_64-linux-musl)
+        run: zig build test -Dauth=shadow -Dtarget=x86_64-linux-musl
+
+      - name: Build static ReleaseSafe binaries (shadow, x86_64 + aarch64)
+        run: |
+          zig build -Dauth=shadow -Dtarget=aarch64-linux-musl -Doptimize=ReleaseSafe
+          zig build -Dauth=shadow -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSafe
+
+      - name: Verify static binary and smoke test
+        run: |
+          file ./zig-out/bin/elev
+          file ./zig-out/bin/elev | grep -qi static
+          ./zig-out/bin/elev --version
+          ./zig-out/bin/elev --help
+          printf 'permit root as root cmd /usr/bin/id\n' > /tmp/elev-ci.conf
+          ./zig-out/bin/elev --check=/tmp/elev-ci.conf
+
+  macos-pam:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Run unit tests (native macOS, pam)
+        run: zig build test -Dauth=pam
+
+      - name: Build ReleaseSafe binary (pam)
+        run: zig build -Dauth=pam -Doptimize=ReleaseSafe
+
+      - name: Smoke test binary
+        run: |
+          ./zig-out/bin/elev --version
+          ./zig-out/bin/elev --help
+
+  openbsd-bsdauth:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Cross-build OpenBSD binaries and test runner (bsdauth)
+        run: |
+          zig build -Dtarget=aarch64-openbsd -Dauth=bsdauth -Doptimize=ReleaseSafe
+          zig build -Dtarget=x86_64-openbsd -Dauth=bsdauth -Doptimize=ReleaseSafe
+          zig build test-bin -Dtarget=x86_64-openbsd -Dauth=bsdauth
+
+      - name: Run unit tests and smoke test on OpenBSD VM
+        uses: vmactions/openbsd-vm@v1
+        with:
+          usesh: true
+          run: |
+            ./zig-out/bin/elev-test
+            ./zig-out/bin/elev --version
+            ./zig-out/bin/elev --help
+
+  freebsd-pam:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and test natively on FreeBSD VM (pam)
+        uses: vmactions/freebsd-vm@v1
+        with:
+          usesh: true
+          run: |
+            fetch -o /tmp/zig.tar.xz https://ziglang.org/download/0.17.1/zig-x86_64-freebsd-0.17.1.tar.xz
+            tar -xf /tmp/zig.tar.xz -C /tmp
+            export PATH="/tmp/zig-x86_64-freebsd-0.17.1:$PATH"
+            zig build test -Dauth=pam
+            zig build -Dauth=pam -Doptimize=ReleaseSafe
+            ./zig-out/bin/elev --version
+            ./zig-out/bin/elev --help

@@ -1,6 +1,6 @@
 .{
     .name = .elev,
-    .version = "1.0.0",
+    .version = "2.0.0",
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .translate_c = .{
@@ -10,6 +10,7 @@
         .zig_pam = .{
             .url = "git+https://github.com/ashametrine/zig-pam#28bdbc14413475c2fad0447685efe2b466b553e2",
             .hash = "zig_pam-0.2.1--cHVhn1gAADO09jEZGlPv4IdJdLlu6OCbQBwHteSzzZU",
+            .lazy = true,
         },
     },
     .paths = .{""},

@@ -1,8 +1,9 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const common = @import("common.zig");
 const config = @import("config.zig");
 const execution = @import("execution.zig");
-const pam = @import("pam.zig");
+const auth = @import("auth.zig");
 const util = @import("util.zig");
 
 const c = @import("elev_c");
@@ -50,8 +51,16 @@ fn ensureStdFds() bool {
     return true;
 }
 
+fn hardenProcess() void {
+    std.posix.setrlimit(.CORE, .{ .cur = 0, .max = 0 }) catch {};
+    if (builtin.target.os.tag == .linux) {
+        _ = std.posix.prctl(.SET_DUMPABLE, .{@as(usize, 0)}) catch {};
+    }
+}
+
 pub fn main(init: std.process.Init) !void {
     if (!ensureStdFds()) std.process.exit(1);
+    hardenProcess();
     common.audit.open();
     const allocator = std.heap.c_allocator;
     var args_it = std.process.Args.Iterator.init(init.minimal.args);
@@ -93,14 +102,14 @@ pub fn main(init: std.process.Init) !void {
     defer allocator.free(current_user);
     var tty_buf: [common.max_path]u8 = undefined;
     const tty = common.audit.ttyName(&tty_buf);
-    if (options.reset_timestamp) pam.resetPersistence(allocator, current_user) catch |err| {
+    if (options.reset_timestamp) auth.resetPersistence(allocator, current_user) catch |err| {
         writeAll(init.io, std.Io.File.stderr(), switch (err) {
             error.NoTerminal => "elev: -k: no controlling terminal to identify cached authentication\n",
             else => "elev: -k: could not remove cached authentication\n",
         }) catch {};
         std.process.exit(1);
     };
-    if (options.reset_all_timestamps) pam.resetAllPersistence(allocator, current_user) catch std.process.exit(1);
+    if (options.reset_all_timestamps) auth.resetAllPersistence(allocator, current_user) catch std.process.exit(1);
     if ((options.reset_timestamp or options.reset_all_timestamps) and options.command.len == 0 and !options.check) return;
     if (options.check) std.process.exit(try runCheck(init.io, allocator, &options));
     if (options.list) std.process.exit(try runList(init.io, allocator, &options));
@@ -156,14 +165,14 @@ pub fn main(init: std.process.Init) !void {
     var rule_buf: [32]u8 = undefined;
     const rule_detail = std.mem.print(&rule_buf, "rule {d}", .{match.line}) catch "rule";
 
-    const scope_data = pam.serializeCacheScope(allocator, &context) catch {
+    const scope_data = auth.serializeCacheScope(allocator, &context) catch {
         try writeAll(init.io, std.Io.File.stderr(), "elev: out of memory\n");
         std.process.exit(1);
     };
     defer allocator.free(scope_data);
     var scope_buffer: [17]u8 = undefined;
-    const scope = pam.buildCacheScope(scope_data, &scope_buffer);
-    var session = pam.authenticate(init.io, allocator, context.user, context.target_name, scope, scope_data, match.nopass, match.persist, options.non_interactive) catch |err| {
+    const scope = auth.buildCacheScope(scope_data, &scope_buffer);
+    var session = auth.authenticate(init.io, allocator, context.user, context.target_name, scope, scope_data, match.nopass, match.persist, options.non_interactive) catch |err| {
         const info: struct { kind: []const u8, msg: []const u8 } = switch (err) {
             error.PasswordRequired => .{ .kind = "password required", .msg = "elev: a password is required\n" },
             error.TerminalRequired => .{ .kind = "terminal required", .msg = "elev: a terminal is required to authenticate\n" },
@@ -269,7 +278,7 @@ fn writeQuoted(writer: *std.Io.Writer, value: []const u8) !void {
 fn listRule(writer: *std.Io.Writer, rule: *const common.Rule) !void {
     try writer.print("{d} {s} as=", .{ rule.line, if (rule.rule_type == .permit) "permit" else "deny" });
     try writeQuoted(writer, rule.as_user);
-    if (rule.rule_type == .permit) try writer.print(" auth={s}", .{if (rule.nopass) "nopass" else "pam"});
+    if (rule.rule_type == .permit) try writer.print(" auth={s}", .{if (rule.nopass) "nopass" else @tagName(auth.backend)});
     try writer.writeAll(" cmd=");
     if (rule.cmd) |cmd| try writeQuoted(writer, cmd) else try writer.writeByte('*');
     for (rule.args[0..rule.argc]) |arg| {
@@ -464,7 +473,7 @@ test "list filters subjects and target and preserves rule order" {
     var output = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer output.deinit();
     for (list.items.items) |*rule| if (listMatches(rule, &context, true)) try listRule(&output.writer, rule);
-    try std.testing.expectEqualStrings("1 permit as=\"root\" auth=pam cmd=\"/usr/bin/id\"\n" ++
+    try std.testing.expectEqualStrings("1 permit as=\"root\" auth=" ++ @tagName(auth.backend) ++ " cmd=\"/usr/bin/id\"\n" ++
         "2 deny as=\"root\" cmd=\"/usr/bin/id\" arg=\"-u\"\n", output.written());
     try std.testing.expect(listMatches(&list.items.items[3], &context, false));
 }
@@ -563,6 +572,6 @@ test "import module tests" {
     _ = common;
     _ = config;
     _ = execution;
-    _ = pam;
+    _ = auth;
     _ = util;
 }

@@ -1,7 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const common = @import("common.zig");
-const pam = @import("pam.zig");
+const auth = @import("auth.zig");
 const util = @import("util.zig");
 
 const c = @import("elev_c");
@@ -691,7 +691,7 @@ fn loginArgv0(allocator: std.mem.Allocator, path: []const u8) ![:0]u8 {
     return allocator.printSentinel("-{s}", .{base}, 0);
 }
 
-pub fn run(io: std.Io, allocator: std.mem.Allocator, context: *const common.Context, rule: *const common.Rule, session: *pam.Session) RunError!c_int {
+pub fn run(io: std.Io, allocator: std.mem.Allocator, context: *const common.Context, rule: *const common.Rule, session: *auth.Session) RunError!c_int {
     var z_args = std.ArrayList([:0]u8).empty;
     defer {
         for (z_args.items) |arg| allocator.free(arg);
@@ -726,7 +726,7 @@ pub fn run(io: std.Io, allocator: std.mem.Allocator, context: *const common.Cont
     var tty_buf: [common.max_path]u8 = undefined;
     const tty = common.audit.ttyName(&tty_buf);
 
-    var env = pam.pamEnvMap(session) catch return error.OutOfMemory;
+    var env = auth.envMap(session) catch return error.OutOfMemory;
     defer env.deinit();
     var terminal = Terminal{};
     terminal.save(io);

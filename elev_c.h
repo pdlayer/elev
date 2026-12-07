@@ -37,3 +37,7 @@ struct timespec {
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <crypt.h>
+#include <shadow.h>
+#endif

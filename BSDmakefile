@@ -13,6 +13,11 @@ DESTDIR?=
 
 ZIG?= zig
 OPTIMIZE?= ReleaseSafe
+AUTH?=
+ZIG_FLAGS?=
+.if !empty(AUTH)
+ZIG_FLAGS+= -Dauth=${AUTH}
+.endif
 
 INSTALL?= install
 INSTALL_PROGRAM?= ${INSTALL} -m 4755
@@ -29,10 +34,10 @@ ZIG_OUT= zig-out/bin/${TARGET}
 all: build
 
 build:
-	${ZIG} build -Doptimize=${OPTIMIZE}
+	${ZIG} build -Doptimize=${OPTIMIZE} ${ZIG_FLAGS}
 
 test:
-	${ZIG} build test -Doptimize=${OPTIMIZE}
+	${ZIG} build test -Doptimize=${OPTIMIZE} ${ZIG_FLAGS}
 
 clean:
 	${RM_TREE} zig-out .zig-cache zig-pkg src pkg srcpkg
@@ -51,20 +56,23 @@ install: build
 	${INSTALL_DATA} elev.zsh ${DESTDIR}${ZSHCOMPDIR}/_elev
 	${MKDIR} ${DESTDIR}${FISHCOMPDIR}
 	${INSTALL_DATA} elev.fish ${DESTDIR}${FISHCOMPDIR}/elev.fish
-	${MKDIR} ${DESTDIR}${PAMDIR}
-	@if [ -f ${DESTDIR}${PAMDIR}/elev ]; then \
-		echo "keeping existing ${DESTDIR}${PAMDIR}/elev"; \
-	else \
-		profile='${PAM_PROFILE}'; \
-		if [ -z "$$profile" ]; then \
-			if [ -f ${DESTDIR}${PAMDIR}/system ] && [ ! -f ${DESTDIR}${PAMDIR}/system-auth ]; then \
-				profile=elev.pam.bsd; \
-			else \
-				profile=elev.pam; \
+	@os=$$(uname -s); \
+	if [ "${AUTH}" != "bsdauth" ] && [ "${AUTH}" != "shadow" ] && { [ "$$os" != "OpenBSD" ] || [ "${AUTH}" = "pam" ]; }; then \
+		${MKDIR} ${DESTDIR}${PAMDIR}; \
+		if [ -f ${DESTDIR}${PAMDIR}/elev ]; then \
+			echo "keeping existing ${DESTDIR}${PAMDIR}/elev"; \
+		else \
+			profile='${PAM_PROFILE}'; \
+			if [ -z "$$profile" ]; then \
+				if [ -f ${DESTDIR}${PAMDIR}/system ] && [ ! -f ${DESTDIR}${PAMDIR}/system-auth ]; then \
+					profile=elev.pam.bsd; \
+				else \
+					profile=elev.pam; \
+				fi; \
 			fi; \
+			echo "${INSTALL_DATA} $$profile ${DESTDIR}${PAMDIR}/elev"; \
+			${INSTALL_DATA} "$$profile" ${DESTDIR}${PAMDIR}/elev; \
 		fi; \
-		echo "${INSTALL_DATA} $$profile ${DESTDIR}${PAMDIR}/elev"; \
-		${INSTALL_DATA} "$$profile" ${DESTDIR}${PAMDIR}/elev; \
 	fi
 	${INSTALL} -d -m 700 ${DESTDIR}${RUNTIME_DIR}
 
