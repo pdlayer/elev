@@ -19,7 +19,7 @@
         {
           default = pkgs.stdenv.mkDerivation {
             pname = "elev";
-            version = "2.1.0";
+            version = "2.1.3";
 
             src = ./.;
 
