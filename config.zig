@@ -366,7 +366,7 @@ fn openSecureComponent(allocator: std.mem.Allocator, dirfd: c_int, name: []const
     defer allocator.free(path_z);
     var flags: std.posix.O = .{ .CLOEXEC = true, .NOFOLLOW = true };
     if (!final) flags.DIRECTORY = true;
-    const fd = std.posix.openat(dirfd, name, flags, 0) catch
+    const fd = common.openat(dirfd, name, flags, 0) catch
         return fatal("openat: {s}: {s}", .{ path, errnoText() });
     errdefer _ = c.close(fd);
     try validateOpenedIdentity(fd, path, path_z.ptr, final);

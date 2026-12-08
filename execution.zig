@@ -350,7 +350,7 @@ fn verifyDigestFd(fd: c_int, expected: [32]u8, policy: DigestPolicy) !void {
 }
 
 fn openDigestCommand(command: [*:0]const u8, expected: [32]u8) !c_int {
-    const fd = std.posix.openat(std.posix.AT.FDCWD, std.mem.span(command), .{ .CLOEXEC = true, .NOFOLLOW = true }, 0) catch return error.OpenFailed;
+    const fd = common.openat(std.posix.AT.FDCWD, std.mem.span(command), .{ .CLOEXEC = true, .NOFOLLOW = true }, 0) catch return error.OpenFailed;
     errdefer _ = c.close(fd);
     try verifyDigestFd(fd, expected, .{});
     return fd;
@@ -409,7 +409,7 @@ fn validateTrustedDirectory(fd: c_int, owner: c.uid_t) !void {
 
 fn openTrustedChildDirectory(dir: c_int, component: []const u8, owner: c.uid_t) !c_int {
     if (std.mem.eql(u8, component, ".") or std.mem.eql(u8, component, "..")) return error.UnsafePath;
-    const next = std.posix.openat(dir, component, .{ .DIRECTORY = true, .CLOEXEC = true, .NOFOLLOW = true }, 0) catch return error.OpenFailed;
+    const next = common.openat(dir, component, .{ .DIRECTORY = true, .CLOEXEC = true, .NOFOLLOW = true }, 0) catch return error.OpenFailed;
     errdefer _ = c.close(next);
     try validateTrustedDirectory(next, owner);
     return next;
@@ -445,7 +445,7 @@ fn openTrustedDirectory(command: [*:0]const u8) !c_int {
     const path = std.mem.span(command);
     if (path.len == 0 or path[0] != '/') return error.NotAbsolutePath;
     const dir_path, _ = std.mem.cutScalarLast(u8, path, '/') orelse return error.NotAbsolutePath;
-    var dir = std.posix.openat(std.posix.AT.FDCWD, "/", .{ .DIRECTORY = true, .CLOEXEC = true, .NOFOLLOW = true }, 0) catch return error.OpenFailed;
+    var dir = common.openat(std.posix.AT.FDCWD, "/", .{ .DIRECTORY = true, .CLOEXEC = true, .NOFOLLOW = true }, 0) catch return error.OpenFailed;
     errdefer _ = c.close(dir);
     try validateTrustedDirectory(dir, 0);
     var components = std.mem.tokenizeScalar(u8, dir_path, '/');
@@ -467,7 +467,7 @@ fn openTrustedCommand(command: [*:0]const u8) !c_int {
 }
 
 fn openTrustedFile(dir: c_int, name: []const u8, owner: c.uid_t) !c_int {
-    const fd = std.posix.openat(dir, name, .{ .CLOEXEC = true, .NOFOLLOW = true }, 0) catch return error.OpenFailed;
+    const fd = common.openat(dir, name, .{ .CLOEXEC = true, .NOFOLLOW = true }, 0) catch return error.OpenFailed;
     errdefer _ = c.close(fd);
     var st: c.struct_stat = undefined;
     if (c.fstat(fd, &st) != 0) return error.StatFailed;
@@ -639,7 +639,7 @@ fn runChild(context: *const common.Context, rule: *const common.Rule, env: *cons
         attachPty(device, fds);
     } else if ((rule.pty or lowersPrivilege(context)) and c.setsid() == -1) childFail(fds, std.c._errno().*, "setsid");
     var exec_script = false;
-    const exec_fd = if (rule.digest != null or rule.safeowner)
+    const exec_fd: c_int = if (rule.digest != null or rule.safeowner)
         resolveExecFd(rule, command) catch |err| verificationFailure(fds, err)
     else if (std.mem.indexOfScalar(u8, std.mem.span(command), '/') != null) blk: {
         const verified = openVerifiedCommand(context, command) catch |err| verificationFailure(fds, err);
@@ -942,7 +942,7 @@ test "digest verification hashes an opened descriptor and rejects scripts" {
 }
 
 test "a root owned system binary satisfies the digest ownership policy" {
-    const fd = std.posix.openat(std.posix.AT.FDCWD, "/usr/bin/env", .{ .CLOEXEC = true, .NOFOLLOW = true }, 0) catch return error.SkipZigTest;
+    const fd = common.openat(std.posix.AT.FDCWD, "/usr/bin/env", .{ .CLOEXEC = true, .NOFOLLOW = true }, 0) catch return error.SkipZigTest;
     defer _ = c.close(fd);
     var st: c.struct_stat = undefined;
     if (c.fstat(fd, &st) != 0 or st.st_uid != 0) return error.SkipZigTest;

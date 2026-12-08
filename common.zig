@@ -20,6 +20,26 @@ pub fn writeAllFd(fd: c_int, bytes: []const u8) !void {
     }
 }
 
+/// Like std.posix.openat, but handles FreeBSD's EMLINK from O_NOFOLLOW on symlinks
+/// without triggering std.posix.unexpectedErrno.
+pub fn openat(dir_fd: c_int, path: []const u8, flags: std.posix.O, mode: std.posix.mode_t) !c_int {
+    const path_c = std.posix.toPosixPath(path) catch {
+        std.c._errno().* = c.ENAMETOOLONG;
+        return error.NameTooLong;
+    };
+    const openat_fn = if (std.posix.lfs64_abi) std.c.openat64 else std.c.openat;
+    while (true) {
+        const rc = openat_fn(dir_fd, &path_c, flags, mode);
+        if (rc >= 0) return rc;
+        switch (std.posix.errno(rc)) {
+            .INTR => continue,
+            .EXIST => return error.PathAlreadyExists,
+            .LOOP, .MLINK => return error.SymLinkLoop,
+            else => return error.OpenFailed,
+        }
+    }
+}
+
 // Linux kernel termios differs from libc's layout; call the kernel directly.
 pub fn terminalGet(fd: c_int) !std.posix.termios {
     if (builtin.target.os.tag != .linux) return std.posix.tcgetattr(fd);

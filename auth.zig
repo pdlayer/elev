@@ -239,7 +239,7 @@ pub const RuntimeDir = struct {
     fd: c_int,
 
     pub fn open() ?RuntimeDir {
-        const fd = std.posix.openat(std.posix.AT.FDCWD, common.run_path, .{ .DIRECTORY = true, .CLOEXEC = true, .NOFOLLOW = true }, 0) catch return null;
+        const fd = common.openat(std.posix.AT.FDCWD, common.run_path, .{ .DIRECTORY = true, .CLOEXEC = true, .NOFOLLOW = true }, 0) catch return null;
         if (!validRuntimeDirFd(fd)) {
             _ = c.close(fd);
             return null;
@@ -287,7 +287,7 @@ const AuthLock = struct {
 
     fn openIn(dir_fd: c_int, name: []const u8, expected_uid: c.uid_t) Error!AuthLock {
         const old = c.umask(0o077);
-        const opened = std.posix.openat(dir_fd, name, .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true, .NOFOLLOW = true }, 0o600);
+        const opened = common.openat(dir_fd, name, .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true, .NOFOLLOW = true }, 0o600);
         _ = c.umask(old);
         const fd = opened catch return error.AuthenticationCoordinationFailed;
         errdefer _ = c.close(fd);
@@ -426,7 +426,7 @@ pub fn checkPersist(user: [*:0]const u8, key: [*:0]const u8, data: []const u8, l
     defer dir.close();
     var name_buf: [max_name]u8 = undefined;
     const name = persistName(user, key, &name_buf) orelse return false;
-    const fd = std.posix.openat(dir.fd, name, .{ .CLOEXEC = true, .NOFOLLOW = true }, 0) catch return false;
+    const fd = common.openat(dir.fd, name, .{ .CLOEXEC = true, .NOFOLLOW = true }, 0) catch return false;
     defer _ = c.close(fd);
     var st: c.struct_stat = undefined;
     if (c.fstat(fd, &st) != 0 or !validPersistFile(&st)) return false;
@@ -449,12 +449,12 @@ fn modifiedSeconds(st: *const c.struct_stat) c.time_t {
 }
 
 fn openTimestamp(dir_fd: c_int, name: []const u8) !c_int {
-    if (std.posix.openat(dir_fd, name, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .CLOEXEC = true, .NOFOLLOW = true }, 0o600)) |fd| {
+    if (common.openat(dir_fd, name, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .CLOEXEC = true, .NOFOLLOW = true }, 0o600)) |fd| {
         return fd;
     } else |err| {
         if (err != error.PathAlreadyExists) return err;
     }
-    return std.posix.openat(dir_fd, name, .{ .ACCMODE = .RDWR, .CLOEXEC = true, .NOFOLLOW = true }, 0);
+    return common.openat(dir_fd, name, .{ .ACCMODE = .RDWR, .CLOEXEC = true, .NOFOLLOW = true }, 0);
 }
 
 pub fn updatePersist(user: [*:0]const u8, key: [*:0]const u8, data: []const u8) Error!void {
